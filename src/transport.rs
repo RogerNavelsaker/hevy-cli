@@ -96,6 +96,7 @@ pub fn execute_auth(origin: &Url, req: &Prepared, auth: Option<Auth>) -> Result<
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(60)))
         .build()
         .into();
     let mut url = origin
