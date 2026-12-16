@@ -12,6 +12,14 @@ pub struct Response {
     pub content_type: Option<String>,
     pub body: Vec<u8>,
     pub final_url: Url,
+    /// Lowercased header names with their (UTF-8) values.
+    pub headers: Vec<(String, String)>,
+}
+
+fn collect_headers(h: &ureq::http::HeaderMap) -> Vec<(String, String)> {
+    h.iter()
+        .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+        .collect()
 }
 
 #[derive(Debug)]
@@ -156,6 +164,7 @@ pub fn execute_auth(origin: &Url, req: &Prepared, auth: Option<Auth>) -> Result<
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let headers = collect_headers(resp.headers());
         let mut out = Vec::new();
         resp.into_body()
             .into_reader()
@@ -166,6 +175,7 @@ pub fn execute_auth(origin: &Url, req: &Prepared, auth: Option<Auth>) -> Result<
             content_type,
             body: out,
             final_url: url,
+            headers,
         });
     }
 }
@@ -200,6 +210,7 @@ pub fn send_once(
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let headers = collect_headers(resp.headers());
     let mut out = Vec::new();
     resp.into_body()
         .into_reader()
@@ -211,5 +222,6 @@ pub fn send_once(
         content_type,
         body: out,
         final_url: url.clone(),
+        headers,
     })
 }
