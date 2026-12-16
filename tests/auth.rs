@@ -1,7 +1,7 @@
 mod common;
 
 use common::{Machine, Mock, Reply};
-use hevy_cli::credstore::{CredentialStore, MemStore, Secret};
+use hevy_cli::credstore::{CredentialStore, Kind, MemStore, Secret};
 
 const KEY: &str = "hevy-key-0123456789";
 
@@ -235,13 +235,13 @@ fn server_echoed_key_is_redacted_from_errors() {
 
 struct Broken;
 impl CredentialStore for Broken {
-    fn set(&self, _: &str, _: &str, _: &Secret) -> Result<(), String> {
+    fn put(&self, _: Kind, _: &str, _: &str, _: &Secret) -> Result<(), String> {
         Err("OS credential store unavailable".into())
     }
-    fn get(&self, _: &str, _: &str) -> Result<Option<Secret>, String> {
+    fn fetch(&self, _: Kind, _: &str, _: &str) -> Result<Option<Secret>, String> {
         Err("OS credential store unavailable".into())
     }
-    fn delete(&self, _: &str, _: &str) -> Result<bool, String> {
+    fn remove(&self, _: Kind, _: &str, _: &str) -> Result<bool, String> {
         Err("OS credential store unavailable".into())
     }
 }
