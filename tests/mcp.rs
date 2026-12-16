@@ -870,3 +870,50 @@ fn network_bind_policy() {
     assert_eq!(o.code, 2);
     assert!(o.err().contains("refusing to bind"), "{}", o.err());
 }
+
+#[test]
+fn token_store_tracks_usage_and_rejects_corrupt_state() {
+    use hevy_cli::mcp::tokens::{AuthError, TokenStore};
+
+    let path = std::env::temp_dir().join(format!(
+        "hevy-token-coverage-{}-{}.json",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("test")
+    ));
+    let _ = std::fs::remove_file(&path);
+    let store = TokenStore::new(path.clone());
+    assert!(store.active_clients(0).is_empty());
+    assert!(matches!(
+        store.authenticate(None, 0),
+        Err(AuthError::Missing)
+    ));
+
+    let now = hevy_cli::oauth::now();
+    let token = store.create("coverage-client", Grant::Read, None).unwrap();
+    let client = store.authenticate(Some(&token), now).unwrap();
+    assert_eq!(client.name, "coverage-client");
+    assert!(matches!(
+        store.authenticate(Some("wrong-token"), now),
+        Err(AuthError::Invalid)
+    ));
+    store.flush_last_used();
+    assert_eq!(store.list().unwrap()[0].last_used, Some(now));
+
+    let expiring = store
+        .create("expiring-client", Grant::All, Some(1))
+        .unwrap();
+    assert!(matches!(
+        store.authenticate(Some(&expiring), u64::MAX),
+        Err(AuthError::Expired)
+    ));
+    assert_eq!(store.active_clients(u64::MAX), vec!["coverage-client"]);
+
+    std::fs::write(&path, "not valid JSON".repeat(500)).unwrap();
+    assert!(matches!(
+        store.authenticate(Some(&token), now),
+        Err(AuthError::Invalid)
+    ));
+    assert!(store.active_clients(now).is_empty());
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("json.lock"));
+}
