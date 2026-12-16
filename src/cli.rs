@@ -7,6 +7,7 @@ use crate::profile::{self, Config, OauthMeta, Profile};
 use crate::refresh::Refresher;
 use crate::registry::{self, Operation};
 use crate::request::{self, Body, Params, Prepared};
+use crate::robot::{self, RobotErr, Scrubber};
 use crate::scopes;
 use crate::transport::{self, Auth, Error};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -70,6 +71,10 @@ struct Cli {
     /// Output format for list/describe/status and error reports
     #[arg(long, value_enum, global = true)]
     output: Option<Format>,
+    /// Machine mode: exactly one JSON envelope on stdout, no prompts or browser, credentials from
+    /// namespaced HEVY_*_<PROFILE> env vars, rotating OAuth tokens in a state file (never the keyring)
+    #[arg(long, global = true)]
+    robot_mode: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -114,7 +119,7 @@ struct IoArgs {
     #[arg(long, requires = "file")]
     content_type: Option<String>,
     /// Write the response body to this file instead of stdout
-    #[arg(long)]
+    #[arg(long, visible_alias = "output-file")]
     out_file: Option<std::path::PathBuf>,
 }
 
@@ -149,6 +154,17 @@ enum AuthAction {
         /// OAuth: seconds to wait for the browser callback
         #[arg(long, default_value_t = 300)]
         timeout: u64,
+        /// Robot mode: print the authorize URL and exit; finish with `auth complete`
+        #[arg(long)]
+        no_listen: bool,
+    },
+    /// Robot mode: finish a `login --no-listen` from the redirect URL (read from a file or stdin)
+    Complete {
+        name: String,
+        #[arg(long, conflicts_with = "redirect_url_stdin")]
+        redirect_url_file: Option<std::path::PathBuf>,
+        #[arg(long)]
+        redirect_url_stdin: bool,
     },
     /// List profiles (never shows keys)
     List,
@@ -197,6 +213,8 @@ struct CallCli {
     profile: Option<String>,
     #[arg(long, value_enum)]
     output: Option<Format>,
+    #[arg(long)]
+    robot_mode: bool,
     #[command(flatten)]
     io: IoArgs,
 }
@@ -429,8 +447,13 @@ fn open_session<'a>(c: &Ctx<'a>, flag: &Option<String>) -> Res<Session<'a>> {
     })
 }
 
-fn exec(sess: &Session, prepared: &Prepared, auth: Auth, secret: &str) -> Res<transport::Response> {
-    transport::execute_auth(&sess.origin, prepared, Some(auth)).map_err(|e| {
+fn exec(
+    origin: &url::Url,
+    prepared: &Prepared,
+    auth: Auth,
+    secret: &str,
+) -> Res<transport::Response> {
+    transport::execute_auth(origin, prepared, Some(auth)).map_err(|e| {
         let scrub = |m: String| m.replace(secret, "[REDACTED]");
         match e {
             Error::Usage(m) => usage(scrub(m)),
@@ -458,17 +481,22 @@ fn send(c: &mut Ctx, sess: &Session, io: &IoArgs, prepared: Prepared) -> Res {
     // Credentials are only ever attached to requests on the profile's own origin.
     let (resp, secret) = match &sess.cred {
         Cred::Key(k) => (
-            exec(sess, &prepared, Auth::ApiKey(k.expose()), k.expose())?,
+            exec(
+                &sess.origin,
+                &prepared,
+                Auth::ApiKey(k.expose()),
+                k.expose(),
+            )?,
             k.expose().to_string(),
         ),
         Cred::Oauth(r) => {
             let auth = |m: String| fail(exit::AUTH, "auth", m);
             let mut token = r.access_token().map_err(auth)?;
-            let mut resp = exec(sess, &prepared, Auth::Bearer(&token), &token)?;
+            let mut resp = exec(&sess.origin, &prepared, Auth::Bearer(&token), &token)?;
             if resp.status == 401 {
                 // Single retry: a token another process rotated is picked up without refreshing.
                 token = r.force_refresh(&token).map_err(auth)?;
-                resp = exec(sess, &prepared, Auth::Bearer(&token), &token)?;
+                resp = exec(&sess.origin, &prepared, Auth::Bearer(&token), &token)?;
             }
             (resp, token)
         }
@@ -732,11 +760,18 @@ fn run_auth(c: &mut Ctx, fmt: Format, flag: &Option<String>, action: AuthAction)
                 format!("created profile `{name}`{extra}; run `hevy auth login {name}`"),
             )
         }
+        AuthAction::Complete { .. } => {
+            Err(usage("`auth complete` is only available with --robot-mode"))
+        }
         AuthAction::Login {
             name,
             replace_secret,
             timeout,
+            no_listen,
         } => {
+            if no_listen {
+                return Err(usage("--no-listen is only available with --robot-mode"));
+            }
             let (_, cfg) = load_config(c)?;
             let p = existing(&cfg, &name)?;
             let origin = bound_origin(&name, p)?;
@@ -879,8 +914,10 @@ fn run_auth(c: &mut Ctx, fmt: Format, flag: &Option<String>, action: AuthAction)
 }
 
 pub fn run(args: Vec<std::ffi::OsString>, c: &mut Ctx) -> u8 {
+    let robot = args.iter().any(|a| a == "--robot-mode");
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
+        Err(e) if robot => return robot_parse_result(&e, c),
         Err(e) => {
             let code = if e.use_stderr() { exit::USAGE } else { 0 };
             let _ = if e.use_stderr() {
@@ -894,6 +931,13 @@ pub fn run(args: Vec<std::ffi::OsString>, c: &mut Ctx) -> u8 {
     let mut fmt = cli.output.unwrap_or_default();
     let mut profile = cli.profile.clone();
     if let Some(Err(e)) = profile.as_deref().map(profile::validate_name) {
+        if robot {
+            return robot_emit(
+                c,
+                &Scrubber::default(),
+                Err(RobotErr::usage(e, "use --profile")),
+            );
+        }
         report(c, fmt, &usage(e));
         return exit::USAGE;
     }
@@ -908,6 +952,7 @@ pub fn run(args: Vec<std::ffi::OsString>, c: &mut Ctx) -> u8 {
                 profile = profile.or_else(|| v.profile.clone());
                 call = Some(v);
             }
+            Err(e) if robot => return robot_parse_result(&e, c),
             Err(e) if !e.use_stderr() => {
                 let _ = write!(c.out, "{e}");
                 return 0;
@@ -917,6 +962,12 @@ pub fn run(args: Vec<std::ffi::OsString>, c: &mut Ctx) -> u8 {
                 return exit::USAGE;
             }
         }
+    }
+    let robot = robot || cli.robot_mode || call.as_ref().is_some_and(|v| v.robot_mode);
+    if robot {
+        let sc = Scrubber::default();
+        let res = robot_exec(c, &sc, &profile, cli.command, call);
+        return robot_emit(c, &sc, res);
     }
     match dispatch(c, fmt, &profile, cli.command, call) {
         Ok(()) => 0,
@@ -1014,6 +1065,12 @@ fn run_api(
 }
 
 fn call_operation(c: &mut Ctx, profile: &Option<String>, op: &Operation, call: &CallCli) -> Res {
+    let (prepared, io) = prepare_call(c, op, call)?;
+    let sess = open_session(c, profile)?;
+    send(c, &sess, &io, prepared)
+}
+
+fn prepare_call(c: &mut Ctx, op: &Operation, call: &CallCli) -> Res<(Prepared, IoArgs)> {
     if call.values.len() > op.path_params.len() {
         return Err(usage(format!(
             "`{}` takes {} path parameter(s) ({}), got {} positional value(s)",
@@ -1057,6 +1114,524 @@ fn call_operation(c: &mut Ctx, profile: &Option<String>, op: &Operation, call: &
     let params = build_params(&io, path).map_err(usage)?;
     let body = build_body(c, &io).map_err(usage)?;
     let prepared = request::prepare_operation(op, &params, &body).map_err(usage)?;
-    let sess = open_session(c, profile)?;
-    send(c, &sess, &io, prepared)
+    Ok((prepared, io))
+}
+
+// ---------------- robot mode ----------------
+
+type RobotOk = (serde_json::Value, serde_json::Value);
+type RobotRes = Result<RobotOk, RobotErr>;
+
+fn robot_fail(f: Failure) -> RobotErr {
+    let kind = match f.code {
+        exit::USAGE | exit::HTTP => "usage",
+        exit::AUTH => "auth",
+        exit::PERMISSION => "scope",
+        exit::NOT_FOUND => "not_found",
+        exit::RATE_LIMIT => "rate_limit",
+        exit::SERVER => "server",
+        exit::TRANSPORT => "transport",
+        _ => "config",
+    };
+    let hint = match kind {
+        "usage" => "see `hevy --help` and `hevy api describe <operation-id>`",
+        "transport" => "retry; credentials and redirects are restricted to the configured origin",
+        _ => "see the message",
+    };
+    let mut e = RobotErr::new(kind, f.code, f.message, hint);
+    e.http_status = f.status;
+    e
+}
+
+fn envelope_err(e: &RobotErr) -> serde_json::Value {
+    json!({"ok": false, "error": {"kind": e.kind, "message": e.message,
+        "http_status": e.http_status, "exit_code": e.code,
+        "retryable": e.retryable(), "hint": e.hint}})
+}
+
+/// Print exactly one envelope (scrubbed of every secret seen) and return the exit status.
+fn robot_emit(c: &mut Ctx, sc: &Scrubber, res: RobotRes) -> u8 {
+    let (v, code) = match res {
+        Ok((data, meta)) => (json!({"ok": true, "data": data, "meta": meta}), 0),
+        Err(e) => (envelope_err(&e), e.code),
+    };
+    let _ = writeln!(c.out, "{}", sc.apply(&v.to_string()));
+    code
+}
+
+fn robot_parse_result(e: &clap::Error, c: &mut Ctx) -> u8 {
+    let text = e.to_string();
+    let (v, code) = if e.use_stderr() {
+        let err = RobotErr::usage(text.trim(), "see `hevy --help`");
+        (envelope_err(&err), exit::USAGE)
+    } else {
+        (json!({"ok": true, "data": {"text": text}, "meta": {}}), 0)
+    };
+    let _ = writeln!(c.out, "{v}");
+    code
+}
+
+/// Selected profile name (positional > `--profile` > `HEVY_PROFILE` > explicit default), with the
+/// collision check across every name we know of. A profile file is optional in robot mode.
+fn robot_profile(
+    c: &Ctx,
+    flag: &Option<String>,
+    positional: Option<&str>,
+) -> Result<String, RobotErr> {
+    let cfg = match config_file(c) {
+        Ok(p) => Config::load(&p).map_err(|m| {
+            RobotErr::config(
+                m,
+                "fix or remove the profile file; robot mode does not need one",
+            )
+        })?,
+        Err(_) => Config::default(),
+    };
+    let env_profile = c.env.get("HEVY_PROFILE").map(String::as_str);
+    let name = positional
+        .or(flag.as_deref())
+        .filter(|s| !s.is_empty())
+        .or(env_profile.filter(|s| !s.is_empty()))
+        .or(cfg.default_profile.as_deref())
+        .ok_or_else(|| {
+            RobotErr::config(
+                "no profile selected",
+                "pass --profile <name> or set HEVY_PROFILE",
+            )
+        })?;
+    profile::validate_name(name).map_err(|m| RobotErr::usage(m, "use --profile"))?;
+    let known = cfg
+        .profiles
+        .keys()
+        .map(String::as_str)
+        .chain(positional)
+        .chain(flag.as_deref())
+        .chain(env_profile)
+        .chain(cfg.default_profile.as_deref());
+    robot::check_collision(name, known)?;
+    Ok(name.to_string())
+}
+
+fn robot_exec(
+    c: &mut Ctx,
+    sc: &Scrubber,
+    flag: &Option<String>,
+    command: Command,
+    call: Option<CallCli>,
+) -> RobotRes {
+    match command {
+        Command::Auth { action } => match action {
+            AuthAction::Status => robot_status(c, sc, flag),
+            AuthAction::Login {
+                name,
+                replace_secret,
+                timeout,
+                no_listen,
+            } => {
+                if replace_secret {
+                    return Err(RobotErr::usage(
+                        "--replace-secret does not apply in robot mode",
+                        "the client secret comes from HEVY_CLIENT_SECRET_<PROFILE>",
+                    ));
+                }
+                robot_login(c, sc, flag, &name, timeout, no_listen)
+            }
+            AuthAction::Complete {
+                name,
+                redirect_url_file,
+                redirect_url_stdin,
+            } => robot_complete(c, sc, flag, &name, redirect_url_file.as_deref(), redirect_url_stdin),
+            _ => Err(RobotErr::config(
+                "this auth command manages the keyring/profile file and is not available in robot mode",
+                "run it without --robot-mode; robot mode supports `auth status`, `auth login` and `auth complete`",
+            )),
+        },
+        Command::Request { method, path, io } => {
+            let params = build_params(&io, vec![]).map_err(|m| RobotErr::usage(m, "see `hevy request --help`"))?;
+            let body = build_body(c, &io).map_err(|m| RobotErr::usage(m, "see `hevy request --help`"))?;
+            let prepared = request::prepare_raw(&method, &path, &params, &body)
+                .map_err(|m| RobotErr::usage(m, "paths start with /v1"))?;
+            robot_call(c, sc, flag, prepared, &io, "request")
+        }
+        Command::Api { action } => {
+            let reg = registry::load();
+            match action {
+                ApiAction::List { tag } => Ok((
+                    serde_json::to_value(list_ops(&reg, tag.as_deref())).unwrap_or_default(),
+                    json!({"operation": "api list"}),
+                )),
+                ApiAction::Describe { id } => {
+                    let op = find_op(&reg, &id).map_err(robot_fail)?;
+                    Ok((
+                        serde_json::to_value(op).unwrap_or_default(),
+                        json!({"operation": "api describe"}),
+                    ))
+                }
+                ApiAction::Call(_) => {
+                    let call = call.expect("parsed in run()");
+                    let op = find_op(&reg, &call.id).map_err(robot_fail)?;
+                    let (prepared, io) = prepare_call(c, op, &call).map_err(robot_fail)?;
+                    robot_call(c, sc, flag, prepared, &io, &op.id)
+                }
+            }
+        }
+    }
+}
+
+fn list_ops<'a>(reg: &'a registry::Registry, tag: Option<&str>) -> Vec<&'a Operation> {
+    reg.operations
+        .iter()
+        .filter(|o| tag.is_none_or(|t| o.tag.eq_ignore_ascii_case(t)))
+        .collect()
+}
+
+fn find_op<'a>(reg: &'a registry::Registry, id: &str) -> Res<&'a Operation> {
+    registry::find(reg, id)
+        .ok_or_else(|| usage(format!("unknown operation `{id}`; see `hevy api list`")))
+}
+
+fn robot_status(c: &mut Ctx, sc: &Scrubber, flag: &Option<String>) -> RobotRes {
+    let name = robot_profile(c, flag, None)?;
+    let suffix = robot::normalize_profile(&name);
+    let var = |f: &str| robot::var_name(f, &suffix);
+    for f in ["API_KEY", "CLIENT_SECRET"] {
+        if let Some(v) = robot::get(&c.env, f, &suffix) {
+            sc.add(&v);
+        }
+    }
+    let mode = robot::detect(&c.env, &suffix)?;
+    let (norm, _) = robot::origin(&c.env, &suffix)?;
+    let mut data = json!({"profile": name, "credential_source": "env", "origin": norm});
+    match mode {
+        robot::Mode::None => {
+            data["mode"] = json!(null);
+            data["state"] = json!("not-configured");
+            data["missing_env"] = json!([
+                var("API_KEY"),
+                format!("{} + {}", var("CLIENT_ID"), var("CLIENT_SECRET"))
+            ]);
+        }
+        robot::Mode::ApiKey => {
+            data["mode"] = json!("api-key");
+            data["state"] = json!("configured");
+            data["missing_env"] = json!([]);
+        }
+        robot::Mode::Oauth => {
+            let missing: Vec<String> = ["CLIENT_ID", "CLIENT_SECRET"]
+                .into_iter()
+                .filter(|f| robot::get(&c.env, f, &suffix).is_none())
+                .map(var)
+                .collect();
+            let path = robot::state_path(&c.env, &suffix)?;
+            let st = robot::read_state(&path)?.unwrap_or_default();
+            let state = match (&st.tokens, &st.pending) {
+                (Some(b), _) if oauth::now() >= b.expires_at => "access-token-expired",
+                (Some(_), _) => "logged-in",
+                (None, Some(_)) => "pending-authorization",
+                (None, None) => "not-authorized",
+            };
+            data["mode"] = json!("oauth");
+            data["state"] = json!(state);
+            data["client_id"] = json!(robot::get(&c.env, "CLIENT_ID", &suffix));
+            data["redirect_uri"] =
+                json!(oauth::redirect_uri(robot::redirect_port(&c.env, &suffix)?));
+            data["state_file"] = json!(path.display().to_string());
+            data["state_file_exists"] = json!(path.exists());
+            data["missing_env"] = json!(missing);
+            data["scopes"] =
+                json!({"note": "Hevy does not report granted scopes; they are fixed per app"});
+            if let Some(p) = &st.pending {
+                data["pending_authorization_expires_in"] =
+                    json!(p.expires_at as i64 - oauth::now() as i64);
+            }
+            if let Some(b) = &st.tokens {
+                data["username"] = json!(b.username);
+                data["user_id"] = json!(b.user_id);
+                data["access_token_expires_at"] = json!(b.expires_at);
+                data["access_token_expires_in"] = json!(b.expires_at as i64 - oauth::now() as i64);
+            }
+        }
+    }
+    Ok((data, json!({"operation": "auth status"})))
+}
+
+fn rate_limit_meta(headers: &[(String, String)]) -> serde_json::Value {
+    let m: serde_json::Map<String, serde_json::Value> = headers
+        .iter()
+        .filter(|(k, _)| {
+            k == "retry-after" || k.starts_with("x-ratelimit") || k.starts_with("ratelimit")
+        })
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect();
+    serde_json::Value::Object(m)
+}
+
+fn robot_call(
+    c: &mut Ctx,
+    sc: &Scrubber,
+    flag: &Option<String>,
+    prepared: Prepared,
+    io: &IoArgs,
+    op_id: &str,
+) -> RobotRes {
+    let name = robot_profile(c, flag, None)?;
+    let creds = robot::Creds::load(&c.env, &name, sc)?;
+    let (resp, oauth_mode) = match &creds.method {
+        robot::Method::ApiKey(k) => (
+            exec(
+                &creds.origin,
+                &prepared,
+                Auth::ApiKey(k.expose()),
+                k.expose(),
+            )
+            .map_err(robot_fail)?,
+            false,
+        ),
+        robot::Method::Oauth(_) => {
+            let r = robot::RobotRefresher::new(&creds, &c.env, sc)?;
+            let mut token = r.access_token()?;
+            let mut resp =
+                exec(&creds.origin, &prepared, Auth::Bearer(&token), &token).map_err(robot_fail)?;
+            if resp.status == 401 {
+                token = r.force_refresh(&token)?;
+                resp = exec(&creds.origin, &prepared, Auth::Bearer(&token), &token)
+                    .map_err(robot_fail)?;
+            }
+            (resp, true)
+        }
+    };
+    let rl = rate_limit_meta(&resp.headers);
+    let mut meta = json!({"operation": op_id, "profile": name, "http_status": resp.status,
+        "rate_limit": rl});
+    let parsed = serde_json::from_slice::<serde_json::Value>(&resp.body).ok();
+    if (200..300).contains(&resp.status) {
+        if let Some(p) = parsed.as_ref().filter(|v| v.get("page").is_some()) {
+            meta["pagination"] = json!({"page": p.get("page"), "page_count": p.get("page_count")});
+        }
+        return Ok((robot_data(io, &resp, parsed)?, meta));
+    }
+    let detail: String = String::from_utf8_lossy(&resp.body)
+        .chars()
+        .take(500)
+        .collect();
+    let where_ = format!("{} {}", prepared.method, resp.final_url.path());
+    let (kind, code, hint) = match resp.status {
+        401 if oauth_mode => (
+            "auth",
+            exit::AUTH,
+            format!("run `hevy auth login {name} --robot-mode` to authorize again"),
+        ),
+        401 => (
+            "auth",
+            exit::AUTH,
+            format!("check {}", robot::var_name("API_KEY", &creds.suffix)),
+        ),
+        403 if oauth_mode => {
+            let need = scopes_needed(&prepared).filter(|n| !n.is_empty());
+            ("scope", exit::PERMISSION, need.map_or(
+                "the grant lacks a required scope; scopes are fixed per app at developers.hevy.com/apps".to_string(),
+                |n| format!("needs scope {}; scopes are fixed per app at developers.hevy.com/apps", n.join(" or "))))
+        }
+        403 => (
+            "scope",
+            exit::PERMISSION,
+            "the API key is valid but not allowed (the Hevy API needs Hevy Pro)".to_string(),
+        ),
+        404 => ("not_found", exit::NOT_FOUND, "check the ids".to_string()),
+        429 => (
+            "rate_limit",
+            exit::RATE_LIMIT,
+            "back off and retry later (see retry-after in the message when present)".to_string(),
+        ),
+        500..=599 => ("server", exit::SERVER, "retry with backoff".to_string()),
+        _ => (
+            "usage",
+            exit::HTTP,
+            "fix the request parameters".to_string(),
+        ),
+    };
+    let retry = rl
+        .get("retry-after")
+        .and_then(|v| v.as_str())
+        .map(|v| format!(" (retry-after {v})"))
+        .unwrap_or_default();
+    let mut e = RobotErr::new(
+        kind,
+        code,
+        format!("HTTP {} for {where_}{retry}: {detail}", resp.status),
+        hint,
+    );
+    e.http_status = Some(resp.status);
+    Err(e)
+}
+
+fn robot_data(
+    io: &IoArgs,
+    r: &transport::Response,
+    parsed: Option<serde_json::Value>,
+) -> Result<serde_json::Value, RobotErr> {
+    use sha2::{Digest, Sha256};
+    if let Some(f) = &io.out_file {
+        std::fs::write(f, &r.body).map_err(|e| {
+            RobotErr::config(
+                format!("cannot write {}: {e}", f.display()),
+                "check the path",
+            )
+        })?;
+        let sha: String = Sha256::digest(&r.body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        return Ok(
+            json!({"path": f.display().to_string(), "size": r.body.len(),
+            "sha256": sha, "content_type": r.content_type}),
+        );
+    }
+    if r.body.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    if let Some(v) = parsed {
+        return Ok(v);
+    }
+    match std::str::from_utf8(&r.body) {
+        Ok(s) if is_textual(r.content_type.as_deref()) => Ok(json!(s)),
+        _ => Err(RobotErr::usage(
+            "response is binary",
+            "pass --output-file <path> to save it",
+        )),
+    }
+}
+
+fn read_url(c: &mut Ctx, file: Option<&std::path::Path>, stdin: bool) -> Result<String, RobotErr> {
+    let bad =
+        |m: String| RobotErr::usage(m, "use --redirect-url-file <path> or --redirect-url-stdin");
+    match (file, stdin) {
+        (Some(f), false) => {
+            std::fs::read_to_string(f).map_err(|e| bad(format!("cannot read {}: {e}", f.display())))
+        }
+        (None, true) => {
+            let mut b = String::new();
+            c.stdin
+                .read_to_string(&mut b)
+                .map_err(|e| bad(format!("reading stdin: {e}")))?;
+            Ok(b)
+        }
+        _ => Err(bad(
+            "give exactly one of --redirect-url-file or --redirect-url-stdin".into(),
+        )),
+    }
+}
+
+fn token_summary(b: &TokenBlob, name: &str) -> serde_json::Value {
+    json!({"authenticated": true, "profile": name, "username": b.username,
+        "user_id": b.user_id, "access_token_expires_at": b.expires_at})
+}
+
+/// `auth login`: persist a pending attempt, print the authorize URL. With `--no-listen` that is
+/// the one envelope. Otherwise the URL goes to stderr (a diagnostic, no secrets), the loopback
+/// callback is bound, and ONE final envelope follows on stdout once the exchange is done.
+fn robot_login(
+    c: &mut Ctx,
+    sc: &Scrubber,
+    flag: &Option<String>,
+    profile: &str,
+    timeout: u64,
+    no_listen: bool,
+) -> RobotRes {
+    let name = robot_profile(c, flag, Some(profile))?;
+    let creds = robot::Creds::load(&c.env, &name, sc)?;
+    let oauth_creds = creds.oauth()?;
+    let path = robot::state_path(&c.env, &creds.suffix)?;
+    let port = robot::redirect_port(&c.env, &creds.suffix)?;
+    let redirect = oauth::redirect_uri(port);
+    let pending = robot::begin(&path, &creds, &redirect, timeout)?;
+    let url = oauth::authorization_url(
+        &oauth_creds.oauth_origin,
+        &oauth_creds.client_id,
+        &redirect,
+        &pending.state,
+    );
+    let mode = if no_listen { "manual" } else { "listen" };
+    let mut data = json!({"authorize_url": url.as_str(), "redirect_uri": redirect,
+        "expires_in": timeout, "mode": mode});
+    let meta = json!({"operation": "auth login", "profile": name});
+    if no_listen {
+        data["next"] = json!(format!("open authorize_url, approve, then pass the final redirect URL to `hevy auth complete {name} --robot-mode --redirect-url-file <path>` (or --redirect-url-stdin)"));
+        return Ok((data, meta));
+    }
+    let abort = |e: RobotErr| {
+        if let Ok(_l) = robot::lock(&path) {
+            let _ = robot::take_pending(&path, &creds);
+        }
+        e
+    };
+    let listener = oauth::bind_callback(port).map_err(|m| {
+        abort(RobotErr::config(
+            m,
+            "free the redirect port, set HEVY_REDIRECT_PORT_<PROFILE> (it must match the registered redirect URI), or use --no-listen",
+        ))
+    })?;
+    let _ = writeln!(c.err, "authorize_url: {url}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    let cb = listener.wait(&pending.state, deadline).map_err(|m| {
+        abort(RobotErr::new(
+            "auth",
+            exit::AUTH,
+            m,
+            "run `auth login` again",
+        ))
+    })?;
+    sc.add(cb.code.expose());
+    let res = robot::lock(&path).and_then(|_l| {
+        robot::take_pending(&path, &creds).and_then(|_| robot::finish(&path, &creds, &cb.code))
+    });
+    cb.finish(res.is_ok());
+    let b = res?;
+    sc.add(&b.access_token);
+    sc.add(&b.refresh_token);
+    let mut d = token_summary(&b, &name);
+    d["authorize_url"] = data["authorize_url"].clone();
+    d["redirect_uri"] = data["redirect_uri"].clone();
+    d["mode"] = data["mode"].clone();
+    Ok((d, meta))
+}
+
+fn robot_complete(
+    c: &mut Ctx,
+    sc: &Scrubber,
+    flag: &Option<String>,
+    profile: &str,
+    file: Option<&std::path::Path>,
+    stdin: bool,
+) -> RobotRes {
+    let name = robot_profile(c, flag, Some(profile))?;
+    let raw = read_url(c, file, stdin)?;
+    let creds = robot::Creds::load(&c.env, &name, sc)?;
+    creds.oauth()?;
+    let path = robot::state_path(&c.env, &creds.suffix)?;
+    let _l = robot::lock(&path)?;
+    let pending = robot::read_state(&path)?.and_then(|s| s.pending);
+    let Some(pending) = pending else {
+        // reports "no pending authorization" (never started, or replayed)
+        return Err(robot::take_pending(&path, &creds)
+            .err()
+            .expect("no pending attempt"));
+    };
+    // Validate the URL before consuming the attempt, so a typo does not burn it.
+    let code = match robot::parse_redirect(&raw, &pending, sc) {
+        Ok(v) => v,
+        Err(e) if e.kind == "usage" => return Err(e),
+        Err(e) => {
+            let _ = robot::take_pending(&path, &creds);
+            return Err(e);
+        }
+    };
+    robot::take_pending(&path, &creds)?;
+    let b = robot::finish(&path, &creds, &code)?;
+    sc.add(&b.access_token);
+    sc.add(&b.refresh_token);
+    Ok((
+        token_summary(&b, &name),
+        json!({"operation": "auth complete", "profile": name}),
+    ))
 }
