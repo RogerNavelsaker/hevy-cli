@@ -352,6 +352,54 @@ fn every_upstream_failure_maps_to_a_typed_error_without_secrets() {
 }
 
 #[test]
+fn upstream_error_details_are_bounded_and_retry_delays_are_safe() {
+    use hevy_cli::mcp::upstream::classify;
+    use hevy_cli::transport::Response;
+
+    let op = hevy_cli::registry::load()
+        .operations
+        .into_iter()
+        .find(|op| op.id == "get-user-info")
+        .unwrap();
+    let origin = url::Url::parse("https://api.hevyapp.com").unwrap();
+    let make_response = |status, retry_after: Option<&str>, body: &str| Response {
+        status,
+        content_type: None,
+        body: body.as_bytes().to_vec(),
+        final_url: origin.clone(),
+        headers: retry_after
+            .map(|value| vec![("Retry-After".into(), value.into())])
+            .unwrap_or_default(),
+    };
+
+    let forbidden = classify(
+        &make_response(403, None, "no scope"),
+        &op,
+        true,
+        &str::to_owned,
+    );
+    assert_eq!(forbidden.kind, "scope");
+    assert!(forbidden.message.contains("OAuth grant lacks a scope"));
+
+    for (header, expected) in [
+        (None, 60),
+        (Some("invalid"), 60),
+        (Some("0"), 1),
+        (Some("9999"), 3600),
+    ] {
+        let response = make_response(429, header, &"x".repeat(400));
+        let error = classify(&response, &op, false, &str::to_owned);
+        assert_eq!(error.retry_after, Some(expected));
+        assert_eq!(
+            error.message.chars().count(),
+            300 + "Hevy rate limit hit; retry after the given delay: HTTP 429 for get-user-info "
+                .chars()
+                .count()
+        );
+    }
+}
+
+#[test]
 fn rate_limit_blocks_every_client_until_retry_after_without_calling_upstream() {
     let hits = Arc::new(AtomicUsize::new(0));
     let h = hits.clone();
