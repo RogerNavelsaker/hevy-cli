@@ -205,6 +205,28 @@ impl Machine {
         stdin: Option<&[u8]>,
         extra: &[(&str, &str)],
     ) -> Output {
+        self.run_full(store, args, stdin, extra, None)
+    }
+
+    /// Like `run` but with a stand-in for the system browser.
+    pub fn run_browser(
+        &self,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        browser: &hevy_cli::cli::BrowserFn,
+    ) -> Output {
+        let store: &dyn CredentialStore = &*self.store;
+        self.run_full(store, args, stdin, &[], Some(browser))
+    }
+
+    pub fn run_full(
+        &self,
+        store: &dyn CredentialStore,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        extra: &[(&str, &str)],
+        browser: Option<&hevy_cli::cli::BrowserFn>,
+    ) -> Output {
         let mut env: HashMap<String, String> = HashMap::new();
         env.insert(
             "HEVY_CONFIG_DIR".into(),
@@ -219,6 +241,7 @@ impl Machine {
             env,
             store,
             stdin: &mut input,
+            browser,
             interactive: false,
             stdout_is_tty: false,
             out: &mut out,

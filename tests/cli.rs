@@ -377,6 +377,7 @@ fn binary_responses_pass_through_files_unmodified() {
         env,
         store,
         stdin: &mut std::io::empty(),
+        browser: None,
         interactive: false,
         stdout_is_tty: true,
         out: &mut out,

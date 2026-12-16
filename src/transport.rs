@@ -65,10 +65,22 @@ fn same_origin(a: &Url, b: &Url) -> bool {
     a.origin() == b.origin()
 }
 
-/// Execute `req` against `origin`. The API key, if any, is sent as the `api-key` header only
-/// on requests whose origin equals `origin`, and only over https or loopback http.
+/// Credential attached to API requests.
+#[derive(Clone, Copy)]
+pub enum Auth<'a> {
+    ApiKey(&'a str),
+    Bearer(&'a str),
+}
+
+/// Execute with an API key (`api-key` header); see [`execute_auth`].
 pub fn execute(origin: &Url, req: &Prepared, api_key: Option<&str>) -> Result<Response, Error> {
-    if api_key.is_some() && origin.scheme() != "https" && !is_loopback(origin) {
+    execute_auth(origin, req, api_key.map(Auth::ApiKey))
+}
+
+/// Execute `req` against `origin`. The credential, if any, is sent only on requests whose
+/// origin equals `origin`, and only over https or loopback http.
+pub fn execute_auth(origin: &Url, req: &Prepared, auth: Option<Auth>) -> Result<Response, Error> {
+    if auth.is_some() && origin.scheme() != "https" && !is_loopback(origin) {
         return Err(Error::Usage(
             "refusing to send credentials over plain http to a non-loopback host".into(),
         ));
@@ -94,8 +106,10 @@ pub fn execute(origin: &Url, req: &Prepared, api_key: Option<&str>) -> Result<Re
         if let (Some(ct), Some(_)) = (&req.content_type, body) {
             b = b.header("Content-Type", ct);
         }
-        if let Some(k) = api_key.filter(|_| same_origin(origin, &url)) {
-            b = b.header("api-key", k);
+        match auth.filter(|_| same_origin(origin, &url)) {
+            Some(Auth::ApiKey(k)) => b = b.header("api-key", k),
+            Some(Auth::Bearer(t)) => b = b.header("Authorization", format!("Bearer {t}")),
+            None => {}
         }
         let http_req = b
             .body(body.unwrap_or_default().to_vec())
@@ -154,4 +168,48 @@ pub fn execute(origin: &Url, req: &Prepared, api_key: Option<&str>) -> Result<Re
             final_url: url,
         });
     }
+}
+
+/// One request to a fixed URL with extra headers and no redirect following (token endpoint).
+pub fn send_once(
+    url: &Url,
+    method: &str,
+    headers: &[(&str, String)],
+    body: Vec<u8>,
+) -> Result<Response, Error> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut b = ureq::http::Request::builder()
+        .method(method)
+        .uri(url.as_str());
+    for (k, v) in headers {
+        b = b.header(*k, v);
+    }
+    let req = b
+        .body(body)
+        .map_err(|e| Error::Usage(format!("cannot build request: {e}")))?;
+    let resp = agent
+        .run(req)
+        .map_err(|e| Error::Transport(format!("{method} {}: {e}", url.path())))?;
+    let status = resp.status().as_u16();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut out = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take(1 << 20)
+        .read_to_end(&mut out)
+        .map_err(|e| Error::Transport(format!("reading response body: {e}")))?;
+    Ok(Response {
+        status,
+        content_type,
+        body: out,
+        final_url: url.clone(),
+    })
 }

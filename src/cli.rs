@@ -1,21 +1,28 @@
 //! Command-line front end. All I/O and credential access is injected via [`Ctx`] so the
 //! whole CLI can be driven against a mock credential store and loopback servers.
 
-use crate::credstore::{CredentialStore, Secret};
-use crate::profile::{self, Config, Profile};
+use crate::credstore::{CredentialStore, Kind, Secret};
+use crate::oauth::{self, TokenBlob};
+use crate::profile::{self, Config, OauthMeta, Profile};
+use crate::refresh::Refresher;
 use crate::registry::{self, Operation};
 use crate::request::{self, Body, Params, Prepared};
-use crate::transport::{self, Error};
+use crate::scopes;
+use crate::transport::{self, Auth, Error};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::{Read, Write};
+
+pub type BrowserFn = dyn Fn(&str) -> Result<(), String>;
 
 /// Everything the CLI touches outside its own process state.
 pub struct Ctx<'a> {
     pub env: HashMap<String, String>,
     pub store: &'a dyn CredentialStore,
     pub stdin: &'a mut dyn Read,
+    /// Opens a URL in the user's browser; `None` = system default. Tests inject a stand-in.
+    pub browser: Option<&'a BrowserFn>,
     /// True when a human is at the terminal: keys are then read with echo disabled.
     pub interactive: bool,
     /// Whether stdout is a terminal (blocks dumping binary bodies there).
@@ -54,7 +61,7 @@ enum Format {
 #[command(
     name = "hevy",
     version,
-    about = "Hevy CLI (registry-driven REST access to the Hevy public API, API-key profiles)"
+    about = "Hevy CLI (registry-driven REST access to the Hevy public API, API-key and OAuth profiles)"
 )]
 struct Cli {
     /// Profile to use; also HEVY_PROFILE, else the default set by `auth use`
@@ -119,14 +126,35 @@ enum AuthAction {
         /// Origin of the Hevy API (https, or http on loopback)
         #[arg(long, default_value = profile::DEFAULT_BASE_URL)]
         base_url: String,
+        /// OAuth profile (instead of an API key); needs --client-id
+        #[arg(long, requires = "client_id")]
+        oauth: bool,
+        /// OAuth app client ID (not secret) from developers.hevy.com/apps
+        #[arg(long, requires = "oauth")]
+        client_id: Option<String>,
+        /// Loopback callback port; must match the app's registered redirect URI
+        #[arg(long, requires = "oauth", default_value_t = oauth::DEFAULT_REDIRECT_PORT)]
+        redirect_port: u16,
+        /// Scopes the app was registered with (informational, comma separated)
+        #[arg(long, requires = "oauth")]
+        scopes: Option<String>,
     },
-    /// Store (or replace) the profile's API key; hidden prompt, or first stdin line when piped
-    Login { name: String },
+    /// API-key profile: store (or replace) the key (hidden prompt, or first stdin line when
+    /// piped). OAuth profile: browser login (client secret via hidden prompt on first use)
+    Login {
+        name: String,
+        /// OAuth: prompt for the client secret again even if one is stored
+        #[arg(long)]
+        replace_secret: bool,
+        /// OAuth: seconds to wait for the browser callback
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
     /// List profiles (never shows keys)
     List,
     /// Show the selected profile and whether its key is stored (no network)
     Status,
-    /// Delete the profile's stored key (the profile itself is kept)
+    /// Delete the profile's stored credentials (the profile itself is kept)
     Logout { name: String },
     /// Make a profile the default used when neither --profile nor HEVY_PROFILE is set
     Use { name: String },
@@ -342,43 +370,128 @@ fn select_profile(c: &Ctx, flag: &Option<String>, cfg: &Config) -> Res<String> {
     Ok(name)
 }
 
-/// A resolved profile plus its key, ready to make requests.
-struct Session {
-    origin: url::Url,
-    key: Secret,
+/// How a session authenticates.
+enum Cred<'a> {
+    Key(Secret),
+    Oauth(Box<Refresher<'a>>),
 }
 
-fn open_session(c: &Ctx, flag: &Option<String>) -> Res<Session> {
+/// A resolved profile plus its credential, ready to make requests.
+struct Session<'a> {
+    origin: url::Url,
+    name: String,
+    declared_scopes: Vec<String>,
+    cred: Cred<'a>,
+}
+
+fn oauth_origin(name: &str, bound: &str) -> Res<url::Url> {
+    oauth::oauth_origin(bound).map_err(|e| creds(format!("profile `{name}`: {e}")))
+}
+
+fn refresher<'a>(c: &Ctx<'a>, name: &str, bound: &str, meta: &OauthMeta) -> Res<Refresher<'a>> {
+    let dir = profile::config_dir(|k| c.env.get(k).cloned()).map_err(creds)?;
+    Ok(Refresher {
+        store: c.store,
+        origin: transport::parse_origin(bound).map_err(|e| creds(e.to_string()))?,
+        oauth_origin: oauth_origin(name, bound)?,
+        name: name.to_string(),
+        client_id: meta.client_id.clone(),
+        lock_dir: dir,
+    })
+}
+
+fn open_session<'a>(c: &Ctx<'a>, flag: &Option<String>) -> Res<Session<'a>> {
     let (_, cfg) = load_config(c)?;
     let name = select_profile(c, flag, &cfg)?;
     let p = &cfg.profiles[&name];
     let bound = bound_origin(&name, p)?;
+    let origin = transport::parse_origin(&bound).map_err(|e| creds(e.to_string()))?;
+    if let Some(meta) = &p.oauth {
+        let r = refresher(c, &name, &bound, meta)?;
+        return Ok(Session {
+            origin,
+            declared_scopes: meta.scopes.clone(),
+            name,
+            cred: Cred::Oauth(Box::new(r)),
+        });
+    }
     // The HEVY_API_KEY-style env var is deliberately never consulted.
     let key = c.store.get(&bound, &name).map_err(creds)?.ok_or_else(|| {
         creds(format!(
             "profile `{name}` has no stored key for {bound}; run `hevy auth login {name}`"
         ))
     })?;
-    let origin = transport::parse_origin(&bound).map_err(|e| creds(e.to_string()))?;
-    Ok(Session { origin, key })
+    Ok(Session {
+        origin,
+        name,
+        declared_scopes: Vec::new(),
+        cred: Cred::Key(key),
+    })
+}
+
+fn exec(sess: &Session, prepared: &Prepared, auth: Auth, secret: &str) -> Res<transport::Response> {
+    transport::execute_auth(&sess.origin, prepared, Some(auth)).map_err(|e| {
+        let scrub = |m: String| m.replace(secret, "[REDACTED]");
+        match e {
+            Error::Usage(m) => usage(scrub(m)),
+            e => fail(exit::TRANSPORT, "transport", scrub(e.to_string())),
+        }
+    })
+}
+
+fn scope_hint(needed: &[&str], sess: &Session) -> String {
+    let known = if sess.declared_scopes.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (declared for this profile: {})",
+            sess.declared_scopes.join(", ")
+        )
+    };
+    format!(
+        "; this operation needs scope {}{known}. Scopes are fixed when the OAuth app is created at developers.hevy.com/apps",
+        needed.join(" or ")
+    )
 }
 
 fn send(c: &mut Ctx, sess: &Session, io: &IoArgs, prepared: Prepared) -> Res {
-    let redact = |s: &str| sess.key.redact(s);
-    // The key is only ever attached to requests on the profile's own origin.
-    let resp = transport::execute(&sess.origin, &prepared, Some(sess.key.expose())).map_err(
-        |e| match e {
-            Error::Usage(m) => usage(redact(&m)),
-            e => fail(exit::TRANSPORT, "transport", redact(&e.to_string())),
-        },
-    )?;
+    // Credentials are only ever attached to requests on the profile's own origin.
+    let (resp, secret) = match &sess.cred {
+        Cred::Key(k) => (
+            exec(sess, &prepared, Auth::ApiKey(k.expose()), k.expose())?,
+            k.expose().to_string(),
+        ),
+        Cred::Oauth(r) => {
+            let auth = |m: String| fail(exit::AUTH, "auth", m);
+            let mut token = r.access_token().map_err(auth)?;
+            let mut resp = exec(sess, &prepared, Auth::Bearer(&token), &token)?;
+            if resp.status == 401 {
+                // Single retry: a token another process rotated is picked up without refreshing.
+                token = r.force_refresh(&token).map_err(auth)?;
+                resp = exec(sess, &prepared, Auth::Bearer(&token), &token)?;
+            }
+            (resp, token)
+        }
+    };
+    let redact = |s: &str| s.replace(&secret, "[REDACTED]");
     if !(200..300).contains(&resp.status) {
-        return Err(http_failure(
+        let mut f = http_failure(
             resp.status,
             &prepared.method,
             resp.final_url.path(),
             redact(&String::from_utf8_lossy(&resp.body)),
-        ));
+        );
+        if matches!(sess.cred, Cred::Oauth(_)) {
+            match (resp.status, scopes_needed(&prepared)) {
+                (403, Some(n)) if !n.is_empty() => f.message.push_str(&scope_hint(&n, sess)),
+                (401, _) => f.message.push_str(&format!(
+                    "; token rejected even after refresh, run `hevy auth login {}`",
+                    sess.name
+                )),
+                _ => {}
+            }
+        }
+        return Err(f);
     }
     let written = match &io.out_file {
         Some(p) => std::fs::write(p, &resp.body),
@@ -393,11 +506,24 @@ fn send(c: &mut Ctx, sess: &Session, io: &IoArgs, prepared: Prepared) -> Res {
     written.map_err(|e| fail(exit::TRANSPORT, "io", format!("writing output: {e}")))
 }
 
+fn scopes_needed(prepared: &Prepared) -> Option<Vec<&'static str>> {
+    let reg = registry::load();
+    let op = scopes::match_request(&reg, &prepared.method, &prepared.target)?;
+    Some(scopes::for_operation(&op.id).to_vec())
+}
+
 /// Read a key without echo (tty) or as the first stdin line (piped). Never from argv or env.
 fn read_key(c: &mut Ctx, label: &str) -> Res<Secret> {
+    read_secret(
+        c,
+        "API key",
+        &format!("Hevy API key for `{label}` (input hidden): "),
+    )
+}
+
+fn read_secret(c: &mut Ctx, what: &str, prompt: &str) -> Res<Secret> {
     let raw = if c.interactive {
-        rpassword::prompt_password(format!("Hevy API key for `{label}` (input hidden): "))
-            .map_err(|e| usage(format!("reading API key: {e}")))?
+        rpassword::prompt_password(prompt).map_err(|e| usage(format!("reading {what}: {e}")))?
     } else {
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
@@ -405,7 +531,7 @@ fn read_key(c: &mut Ctx, label: &str) -> Res<Secret> {
         while c
             .stdin
             .read(&mut byte)
-            .map_err(|e| usage(format!("reading API key from stdin: {e}")))?
+            .map_err(|e| usage(format!("reading {what} from stdin: {e}")))?
             == 1
         {
             if byte[0] == b'\n' {
@@ -413,11 +539,13 @@ fn read_key(c: &mut Ctx, label: &str) -> Res<Secret> {
             }
             line.push(byte[0]);
         }
-        String::from_utf8(line).map_err(|_| usage("API key is not valid UTF-8"))?
+        String::from_utf8(line).map_err(|_| usage(format!("{what} is not valid UTF-8")))?
     };
     let key = raw.trim();
     if key.is_empty() || key.chars().any(char::is_control) {
-        return Err(usage("API key is empty or contains control characters"));
+        return Err(usage(format!(
+            "{what} is empty or contains control characters"
+        )));
     }
     Ok(Secret::new(key))
 }
@@ -426,11 +554,123 @@ fn key_state(c: &Ctx, name: &str, p: &Profile) -> &'static str {
     let Ok(origin) = bound_origin(name, p) else {
         return "unavailable";
     };
-    match c.store.get(&origin, name) {
+    let r = match &p.oauth {
+        Some(_) => c.store.fetch(Kind::Tokens, &origin, name),
+        None => c.store.get(&origin, name),
+    };
+    match r {
         Ok(Some(_)) => "stored",
         Ok(None) => "missing",
         Err(_) => "unavailable",
     }
+}
+
+fn mode(p: &Profile) -> &'static str {
+    if p.oauth.is_some() {
+        "oauth"
+    } else {
+        "api-key"
+    }
+}
+
+fn load_blob(c: &Ctx, origin: &str, name: &str) -> Option<TokenBlob> {
+    let s = c.store.fetch(Kind::Tokens, origin, name).ok()??;
+    serde_json::from_str(s.expose()).ok()
+}
+
+fn open_browser(c: &Ctx, url: &str) -> Result<(), String> {
+    if let Some(b) = c.browser {
+        return b(url);
+    }
+    let (prog, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") {
+        ("open", vec![url])
+    } else if cfg!(windows) {
+        ("rundll32", vec!["url.dll,FileProtocolHandler", url])
+    } else {
+        ("xdg-open", vec![url])
+    };
+    std::process::Command::new(prog)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("cannot launch {prog}: {e}"))
+}
+
+fn login_oauth(
+    c: &mut Ctx,
+    fmt: Format,
+    name: &str,
+    bound: &str,
+    meta: &OauthMeta,
+    replace_secret: bool,
+    timeout: u64,
+) -> Res {
+    let oauth_o = oauth_origin(name, bound)?;
+    let secret = match c
+        .store
+        .fetch(Kind::ClientSecret, bound, name)
+        .map_err(creds)?
+    {
+        Some(s) if !replace_secret => s,
+        _ => read_secret(
+            c,
+            "client secret",
+            &format!("Hevy OAuth client secret for `{name}` (input hidden): "),
+        )?,
+    };
+    let listener = oauth::bind_callback(meta.redirect_port).map_err(creds)?;
+    let redirect = oauth::redirect_uri(listener.port);
+    let state = oauth::random_token().map_err(creds)?;
+    let url = oauth::authorization_url(&oauth_o, &meta.client_id, &redirect, &state);
+    let _ = writeln!(c.err, "Opening browser. If it does not open, visit:\n{url}");
+    if let Err(m) = open_browser(c, url.as_str()) {
+        let _ = writeln!(c.err, "warning: {m}; open the URL above manually");
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    let cb = listener
+        .wait(&state, deadline)
+        .map_err(|m| fail(exit::AUTH, "auth", m))?;
+    let tokens = match oauth::exchange(&oauth_o, &meta.client_id, &secret, &cb.code) {
+        Ok(t) => t,
+        Err(m) => {
+            cb.finish(false);
+            return Err(fail(exit::AUTH, "auth", secret.redact(&m)));
+        }
+    };
+    let blob = TokenBlob {
+        access_token: tokens.access_token,
+        refresh_token: tokens.refresh_token.unwrap_or_default(),
+        expires_at: tokens.expires_at,
+        user_id: tokens.user_id,
+        username: tokens.username,
+        client_id: meta.client_id.clone(),
+        origin: bound.to_string(),
+    };
+    let json_blob = serde_json::to_string(&blob).map_err(creds)?;
+    c.store
+        .put(Kind::ClientSecret, bound, name, &secret)
+        .map_err(creds)?;
+    c.store
+        .put(Kind::Tokens, bound, name, &Secret::new(json_blob))
+        .map_err(creds)?;
+    cb.finish(true);
+    if fmt == Format::Json {
+        return print_json(
+            c,
+            &json!({"profile": name, "mode": "oauth", "username": blob.username,
+                "user_id": blob.user_id, "access_token_expires_at": blob.expires_at}),
+        );
+    }
+    say(
+        c,
+        format!(
+            "logged in `{name}` as {} (user id {}); tokens saved to OS credential store",
+            blob.username.as_deref().unwrap_or("?"),
+            blob.user_id.as_deref().unwrap_or("?")
+        ),
+    )
 }
 
 fn existing<'a>(cfg: &'a Config, name: &str) -> Res<&'a Profile> {
@@ -442,26 +682,67 @@ fn existing<'a>(cfg: &'a Config, name: &str) -> Res<&'a Profile> {
 
 fn run_auth(c: &mut Ctx, fmt: Format, flag: &Option<String>, action: AuthAction) -> Res {
     match action {
-        AuthAction::Create { name, base_url } => {
+        AuthAction::Create {
+            name,
+            base_url,
+            oauth: is_oauth,
+            client_id,
+            redirect_port,
+            scopes,
+        } => {
             profile::validate_name(&name).map_err(usage)?;
             let base_url = profile::normalize_origin(&base_url).map_err(usage)?;
+            let oauth_meta = if is_oauth {
+                let client_id = client_id.unwrap_or_default();
+                oauth::validate_client_id(&client_id).map_err(usage)?;
+                oauth::oauth_origin(&base_url).map_err(usage)?;
+                if redirect_port == 0 {
+                    return Err(usage("--redirect-port must be 1-65535"));
+                }
+                Some(OauthMeta {
+                    client_id,
+                    redirect_port,
+                    scopes: oauth::parse_scopes(scopes.as_deref().unwrap_or("")).map_err(usage)?,
+                })
+            } else {
+                None
+            };
             let (path, mut cfg) = load_config(c)?;
             if cfg.profiles.contains_key(&name) {
                 return Err(usage(format!(
                     "profile `{name}` exists; use `hevy auth login {name}` to replace its key"
                 )));
             }
-            cfg.profiles.insert(name.clone(), Profile { base_url });
+            let extra = oauth_meta.as_ref().map_or(String::new(), |m| {
+                format!(
+                    " (OAuth; redirect URI {} must be registered for the app)",
+                    oauth::redirect_uri(m.redirect_port)
+                )
+            });
+            cfg.profiles.insert(
+                name.clone(),
+                Profile {
+                    base_url,
+                    oauth: oauth_meta,
+                },
+            );
             cfg.save(&path).map_err(creds)?;
             say(
                 c,
-                format!("created profile `{name}`; run `hevy auth login {name}`"),
+                format!("created profile `{name}`{extra}; run `hevy auth login {name}`"),
             )
         }
-        AuthAction::Login { name } => {
+        AuthAction::Login {
+            name,
+            replace_secret,
+            timeout,
+        } => {
             let (_, cfg) = load_config(c)?;
             let p = existing(&cfg, &name)?;
             let origin = bound_origin(&name, p)?;
+            if let Some(meta) = &p.oauth {
+                return login_oauth(c, fmt, &name, &origin, meta, replace_secret, timeout);
+            }
             let key = read_key(c, &name)?;
             c.store.set(&origin, &name, &key).map_err(creds)?;
             say(c, format!("key for `{name}` saved to OS credential store"))
@@ -477,20 +758,26 @@ fn run_auth(c: &mut Ctx, fmt: Format, flag: &Option<String>, action: AuthAction)
                         p.base_url.clone(),
                         key_state(c, n, p),
                         cfg.default_profile.as_deref() == Some(n),
+                        mode(p),
                     )
                 })
                 .collect();
             if fmt == Format::Json {
                 let v: Vec<_> = rows
                     .iter()
-                    .map(|(n, u, k, d)| json!({"name": n, "base_url": u, "key": k, "default": d}))
+                    .map(|(n, u, k, d, m)| {
+                        json!({"name": n, "base_url": u, "key": k, "default": d, "mode": m})
+                    })
                     .collect();
                 return print_json(c, &json!(v));
             }
-            for (n, u, k, d) in rows {
+            for (n, u, k, d, m) in rows {
                 say(
                     c,
-                    format!("{n}{}\t{u}\tkey: {k}", if d { " (default)" } else { "" }),
+                    format!(
+                        "{n}{}\t{u}\tkey: {k}\tmode: {m}",
+                        if d { " (default)" } else { "" }
+                    ),
                 )?;
             }
             Ok(())
@@ -500,19 +787,77 @@ fn run_auth(c: &mut Ctx, fmt: Format, flag: &Option<String>, action: AuthAction)
             let name = select_profile(c, flag, &cfg)?;
             let p = &cfg.profiles[&name];
             let state = key_state(c, &name, p);
+            let default = cfg.default_profile.as_deref() == Some(name.as_str());
+            let mut v = json!({"name": name, "base_url": p.base_url, "key": state,
+                "default": default, "mode": mode(p)});
+            let mut text = format!(
+                "profile: {name}\nmode: {}\nbase url: {}\nkey: {state}",
+                mode(p),
+                p.base_url
+            );
+            if let Some(meta) = &p.oauth {
+                let bound = bound_origin(&name, p)?;
+                let blob = load_blob(c, &bound, &name);
+                let secret = c
+                    .store
+                    .fetch(Kind::ClientSecret, &bound, &name)
+                    .map(|s| s.is_some())
+                    .unwrap_or(false);
+                v["client_id"] = json!(meta.client_id);
+                v["redirect_uri"] = json!(oauth::redirect_uri(meta.redirect_port));
+                v["client_secret_stored"] = json!(secret);
+                v["scopes"] = json!({"declared": meta.scopes,
+                    "note": "Hevy does not report granted scopes; they are fixed per app"});
+                text.push_str(&format!(
+                    "\nclient id: {}\nredirect uri: {}\nclient secret: {}\nscopes (declared, not reported by Hevy): {}",
+                    meta.client_id,
+                    oauth::redirect_uri(meta.redirect_port),
+                    if secret { "stored" } else { "missing" },
+                    if meta.scopes.is_empty() { "none".into() } else { meta.scopes.join(",") }
+                ));
+                if let Some(b) = blob {
+                    let left = b.expires_at as i64 - oauth::now() as i64;
+                    v["username"] = json!(b.username);
+                    v["user_id"] = json!(b.user_id);
+                    v["access_token_expires_at"] = json!(b.expires_at);
+                    v["access_token_expires_in"] = json!(left);
+                    text.push_str(&format!(
+                        "\nusername: {}\nuser id: {}\naccess token expires in: {left}s (renewed automatically)",
+                        b.username.as_deref().unwrap_or("?"),
+                        b.user_id.as_deref().unwrap_or("?")
+                    ));
+                }
+            }
             if fmt == Format::Json {
-                let v = json!({"name": name, "base_url": p.base_url, "key": state,
-                    "default": cfg.default_profile.as_deref() == Some(name.as_str())});
                 return print_json(c, &v);
             }
-            say(
-                c,
-                format!("profile: {name}\nbase url: {}\nkey: {state}", p.base_url),
-            )
+            say(c, text)
         }
         AuthAction::Logout { name } => {
             let (_, cfg) = load_config(c)?;
-            let origin = bound_origin(&name, existing(&cfg, &name)?)?;
+            let p = existing(&cfg, &name)?;
+            let origin = bound_origin(&name, p)?;
+            if let Some(meta) = &p.oauth {
+                // Hold the refresh lock so a concurrent renewal cannot re-store tokens.
+                let r = refresher(c, &name, &origin, meta)?;
+                let _lock = r.access_token_lock_for_logout();
+                let t = c
+                    .store
+                    .remove(Kind::Tokens, &origin, &name)
+                    .map_err(creds)?;
+                let s = c
+                    .store
+                    .remove(Kind::ClientSecret, &origin, &name)
+                    .map_err(creds)?;
+                return say(
+                    c,
+                    if t || s {
+                        format!("OAuth tokens and client secret for `{name}` deleted from OS credential store. Hevy documents no revocation endpoint, so nothing was revoked remotely")
+                    } else {
+                        format!("`{name}` had no stored credentials")
+                    },
+                );
+            }
             let had = c.store.delete(&origin, &name).map_err(creds)?;
             say(
                 c,
