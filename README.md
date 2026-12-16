@@ -73,7 +73,10 @@ With `--output json`, failures are a JSON object on stderr: `{"error":{"kind","s
 
 ## Development
 
+Toolchain is pinned by devenv (`devenv.yaml`/`devenv.lock`; cargo, rustc, rustfmt, clippy from nixpkgs-multiverse). Enter it with `devenv shell` (or direnv via `.envrc`), then:
+
 ```sh
+devenv shell
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
