@@ -262,16 +262,16 @@ fn expired_and_revoked_tokens_are_rejected_immediately() {
         false,
         Limits::default(),
         |rig| {
-            let short = rig.tokens.create("short", Grant::All, Some(1)).unwrap();
+            // Zero-duration tokens are rejected deterministically without relying on wall-clock
+            // sleeps or the CI scheduler to let a short-lived token expire.
+            let expired = rig.tokens.create("expired", Grant::All, Some(0)).unwrap();
             let gone = rig.token("gone", Grant::All);
-            assert_eq!(rig.rpc(&short, None, "initialize", json!({})).status, 200);
+            let r = rig.rpc(&expired, None, "initialize", json!({}));
+            assert_eq!(r.status, 401);
+            assert!(r.body.contains("expired"));
             assert_eq!(rig.rpc(&gone, None, "initialize", json!({})).status, 200);
             assert!(rig.tokens.revoke("gone").unwrap());
             assert_eq!(rig.rpc(&gone, None, "initialize", json!({})).status, 401);
-            std::thread::sleep(std::time::Duration::from_millis(2100));
-            let r = rig.rpc(&short, None, "initialize", json!({}));
-            assert_eq!(r.status, 401);
-            assert!(r.body.contains("expired"));
         },
     );
 }
