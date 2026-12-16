@@ -2,6 +2,7 @@
 //! whole CLI can be driven against a mock credential store and loopback servers.
 
 use crate::credstore::{CredentialStore, Kind, Secret};
+use crate::mcp::{self, McpAction};
 use crate::oauth::{self, TokenBlob};
 use crate::profile::{self, Config, OauthMeta, Profile};
 use crate::refresh::Refresher;
@@ -90,6 +91,11 @@ enum Command {
     Auth {
         #[command(subcommand)]
         action: AuthAction,
+    },
+    /// Serve the Hevy API to MCP clients (stdio or Streamable HTTP) and manage client tokens
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
     },
     /// Send `METHOD /v1/...` to the profile's origin
     Request {
@@ -964,12 +970,16 @@ pub fn run(args: Vec<std::ffi::OsString>, c: &mut Ctx) -> u8 {
         }
     }
     let robot = robot || cli.robot_mode || call.as_ref().is_some_and(|v| v.robot_mode);
+    let command = match cli.command {
+        Command::Mcp { action } => return run_mcp(c, fmt, robot, &profile, action),
+        other => other,
+    };
     if robot {
         let sc = Scrubber::default();
-        let res = robot_exec(c, &sc, &profile, cli.command, call);
+        let res = robot_exec(c, &sc, &profile, command, call);
         return robot_emit(c, &sc, res);
     }
-    match dispatch(c, fmt, &profile, cli.command, call) {
+    match dispatch(c, fmt, &profile, command, call) {
         Ok(()) => 0,
         Err(f) => {
             report(c, fmt, &f);
@@ -987,6 +997,7 @@ fn dispatch(
 ) -> Res {
     match command {
         Command::Auth { action } => run_auth(c, fmt, profile, action),
+        Command::Mcp { .. } => unreachable!("handled in run()"),
         Command::Request { method, path, io } => {
             let params = build_params(&io, vec![]).map_err(usage)?;
             let body = build_body(c, &io).map_err(usage)?;
@@ -1246,6 +1257,7 @@ fn robot_exec(
                 "run it without --robot-mode; robot mode supports `auth status`, `auth login` and `auth complete`",
             )),
         },
+        Command::Mcp { .. } => unreachable!("handled in run()"),
         Command::Request { method, path, io } => {
             let params = build_params(&io, vec![]).map_err(|m| RobotErr::usage(m, "see `hevy request --help`"))?;
             let body = build_body(c, &io).map_err(|m| RobotErr::usage(m, "see `hevy request --help`"))?;
@@ -1634,4 +1646,217 @@ fn robot_complete(
         token_summary(&b, &name),
         json!({"operation": "auth complete", "profile": name}),
     ))
+}
+
+// ---------------- MCP server ----------------
+
+fn mcp_upstream<'a>(
+    c: &Ctx<'a>,
+    flag: &Option<String>,
+    robot: bool,
+) -> Result<Box<dyn mcp::upstream::Upstream + 'a>, String> {
+    use mcp::upstream::{KeyringCred, KeyringUpstream, RobotUpstream};
+    if robot {
+        let sc = Scrubber::default();
+        let name = robot_profile(c, flag, None).map_err(|e| e.message)?;
+        let creds = robot::Creds::load(&c.env, &name, &sc).map_err(|e| e.message)?;
+        let declared_scopes = robot::get(&c.env, "SCOPES", &creds.suffix)
+            .map(|s| {
+                s.split([',', ' '])
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(Box::new(RobotUpstream {
+            creds,
+            env: c.env.clone(),
+            scrubber: sc,
+            declared_scopes,
+        }));
+    }
+    let s = open_session(c, flag).map_err(|f| f.message)?;
+    let cred = match s.cred {
+        Cred::Key(k) => KeyringCred::Key(k),
+        Cred::Oauth(r) => {
+            r.load()?; // fail at startup, not on the first tool call
+            KeyringCred::Oauth(r)
+        }
+    };
+    Ok(Box::new(KeyringUpstream {
+        name: s.name,
+        origin: s.origin,
+        declared_scopes: s.declared_scopes,
+        cred,
+    }))
+}
+
+fn mcp_token_path(
+    c: &Ctx,
+    file: &Option<std::path::PathBuf>,
+) -> Result<std::path::PathBuf, String> {
+    match file {
+        Some(p) => Ok(p.clone()),
+        None => {
+            profile::config_dir(|k| c.env.get(k).cloned()).map(|d| mcp::tokens::default_path(&d))
+        }
+    }
+}
+
+fn run_mcp(
+    c: &mut Ctx,
+    fmt: Format,
+    robot: bool,
+    profile: &Option<String>,
+    action: McpAction,
+) -> u8 {
+    let res = match action {
+        McpAction::Token { action } => mcp_token(c, action),
+        McpAction::Serve(args) => mcp_serve(c, profile, robot, &args).map(|()| json!(null)),
+    };
+    let sc = Scrubber::default();
+    match (res, robot) {
+        (Ok(v), true) if v.is_null() => 0,
+        (Ok(v), true) => robot_emit(c, &sc, Ok((v, json!({"operation": "mcp"})))),
+        (Ok(v), false) => {
+            if !v.is_null() {
+                let _ = writeln!(
+                    c.out,
+                    "{}",
+                    v.get("text").and_then(|t| t.as_str()).unwrap_or_default()
+                );
+            }
+            0
+        }
+        (Err(m), true) => robot_emit(c, &sc, Err(RobotErr::config(m, "see `hevy mcp --help`"))),
+        (Err(m), false) => {
+            report(c, fmt, &usage(m));
+            exit::USAGE
+        }
+    }
+}
+
+fn mcp_token(c: &mut Ctx, action: mcp::TokenAction) -> Result<serde_json::Value, String> {
+    use mcp::tokens::{Grant, TokenStore};
+    let reg = registry::load();
+    match action {
+        mcp::TokenAction::Create {
+            name,
+            tools,
+            expires,
+            token_file,
+        } => {
+            let grant = Grant::parse(&tools, &reg)?;
+            let ttl = expires
+                .as_deref()
+                .map(mcp::tokens::parse_duration)
+                .transpose()?;
+            let store = TokenStore::new(mcp_token_path(c, &token_file)?);
+            let token = store.create(&name, grant.clone(), ttl)?;
+            let _ = writeln!(
+                c.err,
+                "token `{name}` created (tools: {}); shown once, store it now",
+                grant.describe()
+            );
+            Ok(json!({"name": name, "token": token, "tools": grant.describe(), "text": token}))
+        }
+        mcp::TokenAction::List { token_file } => {
+            let store = TokenStore::new(mcp_token_path(c, &token_file)?);
+            let rows: Vec<_> = store
+                .list()?
+                .into_iter()
+                .map(|e| {
+                    json!({"name": e.name, "tools": e.tools.describe(), "created_at": e.created_at,
+                    "expires_at": e.expires_at, "last_used": e.last_used})
+                })
+                .collect();
+            let text = rows
+                .iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(json!({"tokens": rows, "text": text}))
+        }
+        mcp::TokenAction::Revoke { name, token_file } => {
+            let store = TokenStore::new(mcp_token_path(c, &token_file)?);
+            if !store.revoke(&name)? {
+                return Err(format!("no token named `{name}`"));
+            }
+            Ok(json!({"revoked": name, "text": format!("revoked `{name}`")}))
+        }
+    }
+}
+
+fn mcp_serve(
+    c: &mut Ctx,
+    profile: &Option<String>,
+    robot: bool,
+    a: &mcp::ServeArgs,
+) -> Result<(), String> {
+    use mcp::{http, server::Core, tokens::TokenStore};
+    let up = mcp_upstream(c, profile, robot)?;
+    let tokens = TokenStore::new(mcp_token_path(c, &a.token_file)?);
+    let core = Core::new(
+        &*up,
+        a.allow_write,
+        a.limits(),
+        Box::new(|| tokens.active_clients(oauth::now()).len()),
+    );
+    core.audit.add(Box::new(std::io::stderr()));
+    if let Some(p) = &a.audit_file {
+        core.audit.add_file(p)?;
+    }
+    let Some(addr) = a.listen else {
+        let _ = writeln!(
+            c.err,
+            "hevy mcp: serving profile `{}` on stdio ({})",
+            up.profile(),
+            if a.allow_write {
+                "read-write"
+            } else {
+                "read-only"
+            }
+        );
+        let mut input = std::io::BufReader::new(&mut *c.stdin);
+        return mcp::stdio::serve(&core, &mut input, c.out).map_err(|e| format!("stdio: {e}"));
+    };
+    let tls = match (&a.tls_cert, &a.tls_key) {
+        (Some(cert), Some(key)) => Some(http::load_tls(cert, key)?),
+        _ => None,
+    };
+    if let Some(w) = http::check_bind(&addr, tls.is_some(), a.insecure_allow_plaintext)? {
+        let _ = writeln!(c.err, "{w}");
+    }
+    let listener =
+        std::net::TcpListener::bind(addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
+    if tokens.list()?.is_empty() {
+        let _ = writeln!(
+            c.err,
+            "hevy mcp: no client tokens yet; create one with `hevy mcp token create <name>`"
+        );
+    }
+    let cfg = http::HttpConfig {
+        allow_origins: a.allow_origin.clone(),
+        allow_hosts: a.allow_host.clone(),
+        max_clients: a.max_clients,
+        max_body: a.max_body,
+        idle_secs: a.session_idle,
+        tls,
+        ..Default::default()
+    };
+    mcp::install_signal_handlers();
+    let _ = writeln!(
+        c.err,
+        "hevy mcp: listening on {addr} for profile `{}` ({})",
+        up.profile(),
+        if a.allow_write {
+            "read-write"
+        } else {
+            "read-only"
+        }
+    );
+    http::serve(&listener, &core, &tokens, &cfg, &mcp::STOP).map_err(|e| format!("serve: {e}"))?;
+    tokens.flush_last_used();
+    let _ = writeln!(c.err, "hevy mcp: shut down");
+    Ok(())
 }
