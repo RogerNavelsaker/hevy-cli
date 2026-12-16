@@ -1,0 +1,5 @@
+/target
+.devenv/
+*.profraw
+lcov.info
+.direnv/
