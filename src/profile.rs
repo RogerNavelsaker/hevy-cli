@@ -12,6 +12,20 @@ pub const DEFAULT_BASE_URL: &str = "https://api.hevyapp.com";
 pub struct Profile {
     /// Bare origin, e.g. `https://api.hevyapp.com`.
     pub base_url: String,
+    /// Present for OAuth profiles; absent = API-key profile. A profile is never both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OauthMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OauthMeta {
+    pub client_id: String,
+    /// Fixed loopback callback port; must match the registered redirect URI.
+    pub redirect_port: u16,
+    /// Scopes the user declared the app has (informational; Hevy does not report them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -46,6 +60,12 @@ pub fn normalize_origin(s: &str) -> Result<String, String> {
         return Err("base URL must be https (plain http only for loopback)".into());
     }
     Ok(u.origin().ascii_serialization())
+}
+
+/// Directory holding `profiles.json` (and the refresh lock files).
+pub fn config_dir(get: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    let p = config_path(get)?;
+    Ok(p.parent().map(Path::to_path_buf).unwrap_or_default())
 }
 
 /// `$HEVY_CONFIG_DIR`, else `$XDG_CONFIG_HOME/hevy-cli`, else `$HOME/.config/hevy-cli`.

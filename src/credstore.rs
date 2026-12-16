@@ -30,13 +30,34 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-pub trait CredentialStore {
-    // Every key is bound to a normalized `origin` AND a `profile` name, so a key can never
-    // be read for a different server than the one it was saved for.
-    fn set(&self, origin: &str, profile: &str, key: &Secret) -> Result<(), String>;
-    fn get(&self, origin: &str, profile: &str) -> Result<Option<Secret>, String>;
-    /// Returns whether a key existed.
-    fn delete(&self, origin: &str, profile: &str) -> Result<bool, String>;
+/// What a stored secret is. Each kind has its own keyring account per origin and profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    ApiKey,
+    /// OAuth application client secret (entered once at `auth login`).
+    ClientSecret,
+    /// JSON token blob: access token, rotating refresh token, expiry, user. One entry, so a
+    /// rotated refresh token and its access token are persisted atomically.
+    Tokens,
+}
+
+pub trait CredentialStore: Sync {
+    // Every credential is bound to a normalized `origin`, a `profile` name and a `kind`, so a
+    // secret can never be read for a different server than the one it was saved for.
+    fn put(&self, kind: Kind, origin: &str, profile: &str, secret: &Secret) -> Result<(), String>;
+    fn fetch(&self, kind: Kind, origin: &str, profile: &str) -> Result<Option<Secret>, String>;
+    /// Returns whether a credential existed.
+    fn remove(&self, kind: Kind, origin: &str, profile: &str) -> Result<bool, String>;
+
+    fn set(&self, origin: &str, profile: &str, key: &Secret) -> Result<(), String> {
+        self.put(Kind::ApiKey, origin, profile, key)
+    }
+    fn get(&self, origin: &str, profile: &str) -> Result<Option<Secret>, String> {
+        self.fetch(Kind::ApiKey, origin, profile)
+    }
+    fn delete(&self, origin: &str, profile: &str) -> Result<bool, String> {
+        self.remove(Kind::ApiKey, origin, profile)
+    }
 }
 
 const SERVICE: &str = "hevy-cli";
@@ -44,33 +65,38 @@ const SERVICE: &str = "hevy-cli";
 /// Native OS store (Secret Service / Keychain / Credential Manager). Errors if unavailable.
 pub struct OsStore;
 
-fn account(origin: &str, profile: &str) -> String {
-    format!("v1|{origin}|{profile}")
+/// API-key accounts keep their original name so existing keys stay readable.
+fn account(kind: Kind, origin: &str, profile: &str) -> String {
+    match kind {
+        Kind::ApiKey => format!("v1|{origin}|{profile}"),
+        Kind::ClientSecret => format!("v1|client-secret|{origin}|{profile}"),
+        Kind::Tokens => format!("v1|tokens|{origin}|{profile}"),
+    }
 }
 
-fn entry(origin: &str, profile: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(SERVICE, &account(origin, profile))
+fn entry(kind: Kind, origin: &str, profile: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(SERVICE, &account(kind, origin, profile))
         .map_err(|e| format!("OS credential store unavailable: {e}"))
 }
 
 impl CredentialStore for OsStore {
-    fn set(&self, origin: &str, profile: &str, key: &Secret) -> Result<(), String> {
-        entry(origin, profile)?
-            .set_password(key.expose())
-            .map_err(|e| format!("OS credential store: cannot save key: {e}"))
+    fn put(&self, kind: Kind, origin: &str, profile: &str, secret: &Secret) -> Result<(), String> {
+        entry(kind, origin, profile)?
+            .set_password(secret.expose())
+            .map_err(|e| format!("OS credential store: cannot save secret: {e}"))
     }
-    fn get(&self, origin: &str, profile: &str) -> Result<Option<Secret>, String> {
-        match entry(origin, profile)?.get_password() {
+    fn fetch(&self, kind: Kind, origin: &str, profile: &str) -> Result<Option<Secret>, String> {
+        match entry(kind, origin, profile)?.get_password() {
             Ok(p) => Ok(Some(Secret::new(p))),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(format!("OS credential store: cannot read key: {e}")),
+            Err(e) => Err(format!("OS credential store: cannot read secret: {e}")),
         }
     }
-    fn delete(&self, origin: &str, profile: &str) -> Result<bool, String> {
-        match entry(origin, profile)?.delete_credential() {
+    fn remove(&self, kind: Kind, origin: &str, profile: &str) -> Result<bool, String> {
+        match entry(kind, origin, profile)?.delete_credential() {
             Ok(()) => Ok(true),
             Err(keyring::Error::NoEntry) => Ok(false),
-            Err(e) => Err(format!("OS credential store: cannot delete key: {e}")),
+            Err(e) => Err(format!("OS credential store: cannot delete secret: {e}")),
         }
     }
 }
@@ -89,27 +115,27 @@ impl MemStore {
 }
 
 impl CredentialStore for MemStore {
-    fn set(&self, origin: &str, profile: &str, key: &Secret) -> Result<(), String> {
+    fn put(&self, kind: Kind, origin: &str, profile: &str, secret: &Secret) -> Result<(), String> {
         self.0
             .lock()
             .unwrap()
-            .insert(account(origin, profile), key.clone());
+            .insert(account(kind, origin, profile), secret.clone());
         Ok(())
     }
-    fn get(&self, origin: &str, profile: &str) -> Result<Option<Secret>, String> {
+    fn fetch(&self, kind: Kind, origin: &str, profile: &str) -> Result<Option<Secret>, String> {
         Ok(self
             .0
             .lock()
             .unwrap()
-            .get(&account(origin, profile))
+            .get(&account(kind, origin, profile))
             .cloned())
     }
-    fn delete(&self, origin: &str, profile: &str) -> Result<bool, String> {
+    fn remove(&self, kind: Kind, origin: &str, profile: &str) -> Result<bool, String> {
         Ok(self
             .0
             .lock()
             .unwrap()
-            .remove(&account(origin, profile))
+            .remove(&account(kind, origin, profile))
             .is_some())
     }
 }

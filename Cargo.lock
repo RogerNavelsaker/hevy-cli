@@ -690,11 +690,13 @@ name = "hevy-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "getrandom 0.4.4",
  "keyring",
  "percent-encoding",
  "rpassword",
  "serde",
  "serde_json",
+ "sha2",
  "ureq",
  "url",
 ]
