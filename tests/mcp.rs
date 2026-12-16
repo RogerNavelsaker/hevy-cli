@@ -917,3 +917,54 @@ fn token_store_tracks_usage_and_rejects_corrupt_state() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("json.lock"));
 }
+
+#[test]
+fn upstream_error_json_and_scope_policy_are_explicit() {
+    let reg = hevy_cli::registry::load();
+    let read = reg
+        .operations
+        .iter()
+        .find(|op| op.id == "list-workouts")
+        .unwrap();
+    let write = reg
+        .operations
+        .iter()
+        .find(|op| op.id == "create-workout")
+        .unwrap();
+    assert!(hevy_cli::mcp::upstream::scope_allows(&None, write));
+    assert!(hevy_cli::mcp::upstream::scope_allows(
+        &Some(vec!["read-workout".into()]),
+        read
+    ));
+    assert!(!hevy_cli::mcp::upstream::scope_allows(
+        &Some(vec!["read-profile".into()]),
+        read
+    ));
+    assert!(!hevy_cli::mcp::upstream::scope_allows(
+        &Some(vec!["read-workout".into()]),
+        write
+    ));
+
+    for (kind, retryable) in [
+        ("rate_limit", true),
+        ("server", true),
+        ("transport", true),
+        ("auth", false),
+        ("scope", false),
+        ("not_found", false),
+        ("usage", false),
+    ] {
+        let mut error = ToolError::new(kind, "safe message");
+        error.status = Some(429);
+        error.retry_after = Some(30);
+        let json = error.to_json();
+        assert_eq!(json["kind"], kind);
+        assert_eq!(json["message"], "safe message");
+        assert_eq!(json["retryable"], retryable);
+        assert_eq!(json["http_status"], 429);
+        assert_eq!(json["retry_after"], 30);
+    }
+    let no_metadata = ToolError::new("usage", "invalid request").to_json();
+    assert!(no_metadata.get("http_status").is_none());
+    assert!(no_metadata.get("retry_after").is_none());
+}
