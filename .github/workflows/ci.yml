@@ -1,0 +1,36 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+      - name: Registry is in sync with vendored spec (stdlib python, hash-pinned)
+        run: python3 -I tools/gen_registry.py --check
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Registry gate (one entry per method/path) and tests
+        run: cargo test --locked
+      - name: Coverage gate (line coverage >= 90%)
+        run: cargo llvm-cov --locked --json --summary-only --fail-under-lines 90 --output-path head-cov.json
+      - name: Coverage diff against the base branch (PRs only)
+        if: github.event_name == 'pull_request'
+        run: |
+          git worktree add ../base "origin/${{ github.base_ref }}"
+          if [ -f ../base/Cargo.toml ]; then
+            (cd ../base && cargo llvm-cov --locked --json --summary-only --output-path "$GITHUB_WORKSPACE/base-cov.json")
+            python3 -I tools/cov_diff.py base-cov.json head-cov.json
+          else
+            echo "base has no crate yet; skipping coverage diff"
+          fi
