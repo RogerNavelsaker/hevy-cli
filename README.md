@@ -4,11 +4,11 @@
 
 Unofficial community tool; not affiliated with or endorsed by Hevy. Logo is an original design.
 
-Rust CLI (`hevy`) for the official [Hevy public REST API](https://api.hevyapp.com/docs) (`https://api.hevyapp.com`, header `api-key`). Needs a Hevy Pro account and an API key (see <https://developers.hevy.com>).
+Rust CLI (`hevy`) for the official [Hevy public REST API](https://api.hevyapp.com/docs) (`https://api.hevyapp.com`, header `api-key`). Authenticate with a personal API key (needs Hevy Pro) or with OAuth (your own Hevy OAuth app; see <https://developers.hevy.com/authentication>).
 
 - One executable route per documented operation (28), generated from the pinned official OpenAPI document.
 - Generic `request` escape hatch for any `/v1/...` path.
-- Profiles; the API key lives only in the OS keyring.
+- Profiles, either API-key or OAuth (never both); keys, client secrets and tokens live only in the OS keyring.
 - Typed exit statuses, `--output json`, key redaction, same-origin-only key delivery.
 
 ## Install
@@ -32,6 +32,32 @@ hevy auth logout main                  # delete the stored key, keep the profile
 ```
 
 Profile selection: `--profile NAME`, else `HEVY_PROFILE`, else the default set by `hevy auth use`. An unknown profile is an error; nothing is guessed. The key is never taken from a flag or from the environment (an env `HEVY_API_KEY` is ignored on purpose), is never printed, and is redacted from error output. It is only sent to the profile's validated origin (https, or http on loopback for tests); cross-origin redirects are refused.
+
+### API key or OAuth?
+
+| | API key | OAuth |
+| - | - | - |
+| Setup | create a key at developers.hevy.com (Hevy Pro) | create an OAuth app at developers.hevy.com/apps |
+| Access | everything, as your account | only the scopes the app was registered with |
+| Header | `api-key` | `Authorization: Bearer` (1 h access token, auto-refreshed) |
+| Use when | your own scripts | scoped access, or you want revocable per-app grants |
+
+### OAuth setup
+
+1. Create an app at <https://developers.hevy.com/apps>. Choose its scopes (fixed at creation: `read-workout`, `modify-workout`, `read-routine`, `modify-routine`, `read-exercise`, `modify-exercise`, `read-body-measurement`, `modify-body-measurement`, `read-profile`; `modify-*` includes `read-*`). Register exactly one redirect URI: `http://127.0.0.1:8765/callback`. Until Hevy reviews an app it is limited to 10 accounts.
+2. Create and log in (the client ID is not secret; the **client secret** is asked once at a hidden prompt, never via flag, env or file, and stored in the OS keyring):
+
+```sh
+hevy auth create me --oauth --client-id <CLIENT_ID> [--redirect-port 8765] [--scopes read-workout,read-profile]
+hevy auth login me           # opens the browser, loopback callback on 127.0.0.1:8765, state-checked
+hevy --profile me auth status   # mode, username, user id, token expiry; never tokens
+hevy --profile me api count-workouts
+hevy auth logout me          # clears local tokens + client secret
+```
+
+The loopback listener binds `127.0.0.1:<redirect-port>` and the `redirect_uri` must match the registered one byte for byte. Authorize/token requests go only to `https://hevy.com` (`/oauth/authorize`, `/api/token`); API calls go to `https://api.hevyapp.com`. Hevy has no PKCE and documents no revocation endpoint, so `logout` only clears local credentials (revoke the app in your Hevy account if needed). Hevy does not report granted scopes: `--scopes` is informational, and a `403` names the scope the operation needs (exit status 5).
+
+Access tokens expire after one hour and are renewed automatically before expiry and once after a `401`. Each refresh token works **once**: the next one is stored in the keyring before the new access token is used, under a cross-process lock so parallel invocations never refresh the same token twice. If Hevy rejects the refresh token, tokens are cleared and you must `hevy auth login` again.
 
 Config: `$HEVY_CONFIG_DIR/profiles.json`, else `$XDG_CONFIG_HOME/hevy-cli/`, else `~/.config/hevy-cli/` (metadata only, mode 0600).
 
@@ -90,7 +116,7 @@ CI also enforces line coverage >= 90% and no coverage drop versus the base branc
 
 ## Limitations / future work
 
-- **OAuth is not supported.** The spec lists an OAuth bearer scheme; this CLI is API-key only. OAuth login is future work.
+- OAuth needs your own registered app (client ID + secret); there is no shared app. Token revocation is not available (not documented by Hevy).
 - Image upload requests send the raw file (the API resizes/converts); no client-side validation of size or dimensions.
 - No automatic multi-page fetching (`--all`); paginate with `--page`. The spec caps `pageSize` per endpoint (e.g. 10 for workouts).
 - No automatic retry/backoff on 429; the exit status (7) lets callers decide.
