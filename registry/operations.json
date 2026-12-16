@@ -1,0 +1,506 @@
+{
+  "spec_sha256": "a1e560a1e2626b74eb0cd633289e79056596f874df957b5b7826148d96c886e3",
+  "spec_url": "https://developers.hevy.com/openapi.json",
+  "operations": [
+    {
+      "id": "list-body-measurements",
+      "method": "GET",
+      "path": "/v1/body_measurements",
+      "tag": "Measurements",
+      "summary": "Get a paginated list of body measurements for the authenticated user",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [
+        "page",
+        "pageSize"
+      ],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "create-body-measurement",
+      "method": "POST",
+      "path": "/v1/body_measurements",
+      "tag": "Measurements",
+      "summary": "Create a body measurement entry for a given date. Returns 409 if an entry already exists for that date.",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [],
+      "has_request_body": true,
+      "request_body_required": true,
+      "request_content_types": [
+        "application/json"
+      ],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "get-body-measurement",
+      "method": "GET",
+      "path": "/v1/body_measurements/{date}",
+      "tag": "Measurements",
+      "summary": "Get a single body measurement by date",
+      "deprecated": false,
+      "path_params": [
+        "date"
+      ],
+      "query_params": [],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "update-body-measurement",
+      "method": "PUT",
+      "path": "/v1/body_measurements/{date}",
+      "tag": "Measurements",
+      "summary": "Update an existing body measurement entry for a given date. All fields are overwritten; omitted fields are set to null.",
+      "deprecated": false,
+      "path_params": [
+        "date"
+      ],
+      "query_params": [],
+      "has_request_body": true,
+      "request_body_required": true,
+      "request_content_types": [
+        "application/json"
+      ],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "upload-body-measurement-image",
+      "method": "PUT",
+      "path": "/v1/body_measurements/{date}/image",
+      "tag": "Measurements",
+      "summary": "Upload the progress picture for an existing body measurement entry. Replaces the entry's current picture, if any.",
+      "deprecated": false,
+      "path_params": [
+        "date"
+      ],
+      "query_params": [],
+      "has_request_body": true,
+      "request_body_required": true,
+      "request_content_types": [
+        "image/jpeg",
+        "image/png",
+        "image/webp"
+      ],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "get-exercise-history",
+      "method": "GET",
+      "path": "/v1/exercise_history/{exerciseTemplateId}",
+      "tag": "ExerciseHistory",
+      "summary": "Get exercise history for a specific exercise template",
+      "deprecated": false,
+      "path_params": [
+        "exerciseTemplateId"
+      ],
+      "query_params": [
+        "end_date",
+        "start_date"
+      ],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "list-exercise-templates",
+      "method": "GET",
+      "path": "/v1/exercise_templates",
+      "tag": "ExerciseTemplates",
+      "summary": "Get a paginated list of exercise templates available on the account.",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [
+        "page",
+        "pageSize"
+      ],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "create-exercise-template",
+      "method": "POST",
+      "path": "/v1/exercise_templates",
+      "tag": "ExerciseTemplates",
+      "summary": "Create a new custom exercise template.",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [],
+      "has_request_body": true,
+      "request_body_required": true,
+      "request_content_types": [
+        "application/json"
+      ],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "get-exercise-template",
+      "method": "GET",
+      "path": "/v1/exercise_templates/{exerciseTemplateId}",
+      "tag": "ExerciseTemplates",
+      "summary": "Get a single exercise template by id.",
+      "deprecated": false,
+      "path_params": [
+        "exerciseTemplateId"
+      ],
+      "query_params": [],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "list-pinned-notes",
+      "method": "GET",
+      "path": "/v1/pinned_notes",
+      "tag": "PinnedNotes",
+      "summary": "Get a paginated list of the notes the user pinned to exercise templates, oldest first. Notes on workout and routine exercises are returned with their workout or routine.",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [
+        "exercise_template_id",
+        "page",
+        "pageSize"
+      ],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "create-pinned-note",
+      "method": "POST",
+      "path": "/v1/pinned_notes",
+      "tag": "PinnedNotes",
+      "summary": "Pin a note to an exercise template",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [],
+      "has_request_body": true,
+      "request_body_required": true,
+      "request_content_types": [
+        "application/json"
+      ],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "delete-pinned-note",
+      "method": "DELETE",
+      "path": "/v1/pinned_notes/{noteId}",
+      "tag": "PinnedNotes",
+      "summary": "Delete a pinned note",
+      "deprecated": false,
+      "path_params": [
+        "noteId"
+      ],
+      "query_params": [],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "update-pinned-note",
+      "method": "PUT",
+      "path": "/v1/pinned_notes/{noteId}",
+      "tag": "PinnedNotes",
+      "summary": "Update the content of a pinned note",
+      "deprecated": false,
+      "path_params": [
+        "noteId"
+      ],
+      "query_params": [],
+      "has_request_body": true,
+      "request_body_required": true,
+      "request_content_types": [
+        "application/json"
+      ],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "list-routine-folders",
+      "method": "GET",
+      "path": "/v1/routine_folders",
+      "tag": "RoutineFolders",
+      "summary": "Get a paginated list of routine folders available on the account.",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [
+        "page",
+        "pageSize"
+      ],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "create-routine-folder",
+      "method": "POST",
+      "path": "/v1/routine_folders",
+      "tag": "RoutineFolders",
+      "summary": "Create a new routine folder. The folder will be created at index 0, and all other folders will have their indexes incremented.",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [],
+      "has_request_body": true,
+      "request_body_required": true,
+      "request_content_types": [
+        "application/json"
+      ],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "get-routine-folder",
+      "method": "GET",
+      "path": "/v1/routine_folders/{folderId}",
+      "tag": "RoutineFolders",
+      "summary": "Get a single routine folder by id.",
+      "deprecated": false,
+      "path_params": [
+        "folderId"
+      ],
+      "query_params": [],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "list-routines",
+      "method": "GET",
+      "path": "/v1/routines",
+      "tag": "Routines",
+      "summary": "Get a paginated list of routines",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [
+        "page",
+        "pageSize"
+      ],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "create-routine",
+      "method": "POST",
+      "path": "/v1/routines",
+      "tag": "Routines",
+      "summary": "Create a new routine",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [],
+      "has_request_body": true,
+      "request_body_required": true,
+      "request_content_types": [
+        "application/json"
+      ],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "get-routine",
+      "method": "GET",
+      "path": "/v1/routines/{routineId}",
+      "tag": "Routines",
+      "summary": "Get a routine by its Id",
+      "deprecated": false,
+      "path_params": [
+        "routineId"
+      ],
+      "query_params": [],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "update-routine",
+      "method": "PUT",
+      "path": "/v1/routines/{routineId}",
+      "tag": "Routines",
+      "summary": "Update an existing routine",
+      "deprecated": false,
+      "path_params": [
+        "routineId"
+      ],
+      "query_params": [],
+      "has_request_body": true,
+      "request_body_required": true,
+      "request_content_types": [
+        "application/json"
+      ],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "get-user-info",
+      "method": "GET",
+      "path": "/v1/user/info",
+      "tag": "Users",
+      "summary": "Get user info",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "list-workouts",
+      "method": "GET",
+      "path": "/v1/workouts",
+      "tag": "Workouts",
+      "summary": "Get a paginated list of workouts",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [
+        "page",
+        "pageSize"
+      ],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "create-workout",
+      "method": "POST",
+      "path": "/v1/workouts",
+      "tag": "Workouts",
+      "summary": "Create a new workout",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [],
+      "has_request_body": true,
+      "request_body_required": true,
+      "request_content_types": [
+        "application/json"
+      ],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "count-workouts",
+      "method": "GET",
+      "path": "/v1/workouts/count",
+      "tag": "Workouts",
+      "summary": "Get the total number of workouts on the account",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "list-workout-events",
+      "method": "GET",
+      "path": "/v1/workouts/events",
+      "tag": "Workouts",
+      "summary": "Retrieve a paged list of workout events (updates or deletes) since a given date. Events are ordered from newest to oldest. The intention is to allow clients to keep their local cache of workouts up to date without having to fetch the entire list of workouts.",
+      "deprecated": false,
+      "path_params": [],
+      "query_params": [
+        "page",
+        "pageSize",
+        "since"
+      ],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "get-workout",
+      "method": "GET",
+      "path": "/v1/workouts/{workoutId}",
+      "tag": "Workouts",
+      "summary": "Get a single workout\u2019s complete details by the workoutId",
+      "deprecated": false,
+      "path_params": [
+        "workoutId"
+      ],
+      "query_params": [],
+      "has_request_body": false,
+      "request_body_required": false,
+      "request_content_types": [],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "update-workout",
+      "method": "PUT",
+      "path": "/v1/workouts/{workoutId}",
+      "tag": "Workouts",
+      "summary": "Update an existing workout",
+      "deprecated": false,
+      "path_params": [
+        "workoutId"
+      ],
+      "query_params": [],
+      "has_request_body": true,
+      "request_body_required": true,
+      "request_content_types": [
+        "application/json"
+      ],
+      "required_query_params": [],
+      "header_params": []
+    },
+    {
+      "id": "upload-workout-image",
+      "method": "POST",
+      "path": "/v1/workouts/{workoutId}/images",
+      "tag": "Workouts",
+      "summary": "Upload an image to a workout. The image is added after the workout's existing media. A workout can have up to 3 images and videos in total.",
+      "deprecated": false,
+      "path_params": [
+        "workoutId"
+      ],
+      "query_params": [],
+      "has_request_body": true,
+      "request_body_required": true,
+      "request_content_types": [
+        "image/jpeg",
+        "image/png",
+        "image/webp"
+      ],
+      "required_query_params": [],
+      "header_params": []
+    }
+  ]
+}
