@@ -2,6 +2,7 @@
 mod common;
 use common::*;
 use hevy_cli::credstore::Secret;
+use hevy_cli::credstore::{CredentialStore, Kind};
 use hevy_cli::mcp::budget::{Budget, Cache, Limits, Reply as CReply};
 use hevy_cli::mcp::server::Core;
 use hevy_cli::mcp::tokens::{ct_eq, Client, Grant};
@@ -967,4 +968,259 @@ fn upstream_error_json_and_scope_policy_are_explicit() {
     let no_metadata = ToolError::new("usage", "invalid request").to_json();
     assert!(no_metadata.get("http_status").is_none());
     assert!(no_metadata.get("retry_after").is_none());
+}
+
+#[test]
+fn token_duration_units_and_invalid_grants_are_checked() {
+    use hevy_cli::mcp::tokens::{parse_duration, Grant};
+
+    assert_eq!(parse_duration(" 2h ").unwrap(), 7_200);
+    assert_eq!(parse_duration("15m").unwrap(), 900);
+    assert_eq!(parse_duration("90s").unwrap(), 90);
+    assert_eq!(parse_duration("25").unwrap(), 25);
+    assert!(parse_duration("0m").is_err());
+    assert!(parse_duration("18446744073709551615d").is_err());
+    assert!(Grant::parse(" ,  ", &hevy_cli::registry::load()).is_err());
+    assert!(serde_json::from_str::<Grant>("\"admin\"").is_err());
+}
+
+#[test]
+fn robot_oauth_upstream_without_tokens_fails_closed_as_auth_error() {
+    use hevy_cli::mcp::upstream::{RobotUpstream, Upstream};
+    use hevy_cli::request::{Body, Params};
+    use hevy_cli::robot::{Creds, Scrubber};
+    use std::collections::HashMap;
+
+    let mock = ok_mock();
+    let state_dir = std::env::temp_dir().join(format!("hevy-mcp-missing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state_dir);
+    let env = HashMap::from([
+        ("HEVY_CLIENT_ID_P".into(), "test-client".into()),
+        (
+            "HEVY_CLIENT_SECRET_P".into(),
+            "client-secret-do-not-print".into(),
+        ),
+        ("HEVY_BASE_URL_P".into(), mock.origin.clone()),
+        ("HEVY_STATE_DIR_P".into(), state_dir.display().to_string()),
+    ]);
+    let scrubber = Scrubber::default();
+    let creds = Creds::load(&env, "p", &scrubber).unwrap();
+    let up = RobotUpstream {
+        creds,
+        env,
+        scrubber,
+        declared_scopes: vec![],
+    };
+    assert_eq!(up.profile(), "p");
+    assert_eq!(up.mode(), "oauth");
+    assert_eq!(up.scopes(), None);
+
+    let reg = hevy_cli::registry::load();
+    let op = hevy_cli::registry::find(&reg, "get-user-info").unwrap();
+    let req = hevy_cli::request::prepare_operation(op, &Params::default(), &Body::None).unwrap();
+    let error = up.call(op, &req).unwrap_err();
+    assert_eq!(error.kind, "auth");
+    assert!(error.message.contains("not authorized"));
+    assert!(!error.message.contains("client-secret-do-not-print"));
+    assert!(
+        mock.requests().is_empty(),
+        "no access token means no request"
+    );
+    let _ = std::fs::remove_dir_all(state_dir);
+}
+
+#[test]
+fn oauth_upstream_retries_once_and_scrubs_old_and_rotated_tokens() {
+    use hevy_cli::credstore::Secret;
+    use hevy_cli::mcp::upstream::{KeyringCred, KeyringUpstream, Upstream};
+    use hevy_cli::oauth::TokenBlob;
+    use hevy_cli::refresh::Refresher;
+    use hevy_cli::request::{Body, Params};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let api_hits = Arc::new(AtomicUsize::new(0));
+    let hits = api_hits.clone();
+    let mock = Mock::start(move |request| {
+        if request.target == "/api/token" {
+            assert!(String::from_utf8_lossy(&request.body).contains("refresh_token=REFRESH-OLD"));
+            return Reply::json(
+                r#"{"access_token":"ACCESS-NEW","token_type":"Bearer","expires_in":3600,"refresh_token":"REFRESH-NEW"}"#,
+            );
+        }
+        let n = hits.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            assert_eq!(request.header("authorization"), Some("Bearer ACCESS-OLD"));
+            Reply::status(401, "stale ACCESS-OLD")
+        } else {
+            assert_eq!(request.header("authorization"), Some("Bearer ACCESS-NEW"));
+            Reply::status(403, "ACCESS-OLD and ACCESS-NEW must not leak")
+        }
+    });
+    let machine = Machine::new("mcp-oauth-upstream");
+    let origin = url::Url::parse(&mock.origin).unwrap();
+    let blob = TokenBlob {
+        access_token: "ACCESS-OLD".into(),
+        refresh_token: "REFRESH-OLD".into(),
+        expires_at: hevy_cli::oauth::now() + 3_600,
+        user_id: None,
+        username: None,
+        client_id: "test-client".into(),
+        origin: origin.origin().ascii_serialization(),
+    };
+    machine
+        .store
+        .put(
+            Kind::Tokens,
+            &blob.origin,
+            "p",
+            &Secret::new(serde_json::to_string(&blob).unwrap()),
+        )
+        .unwrap();
+    machine
+        .store
+        .put(
+            Kind::ClientSecret,
+            &blob.origin,
+            "p",
+            &Secret::new("client-secret"),
+        )
+        .unwrap();
+    let refresher = Refresher {
+        store: &*machine.store,
+        origin: origin.clone(),
+        oauth_origin: origin.clone(),
+        name: "p".into(),
+        client_id: "test-client".into(),
+        lock_dir: machine.config_dir.join("locks"),
+    };
+    let up = KeyringUpstream {
+        name: "p".into(),
+        origin,
+        declared_scopes: vec![],
+        cred: KeyringCred::Oauth(Box::new(refresher)),
+    };
+    let reg = hevy_cli::registry::load();
+    let op = hevy_cli::registry::find(&reg, "get-user-info").unwrap();
+    let req = hevy_cli::request::prepare_operation(op, &Params::default(), &Body::None).unwrap();
+
+    let error = up.call(op, &req).unwrap_err();
+    assert_eq!(error.kind, "scope");
+    assert_eq!(error.status, Some(403));
+    assert!(error.message.contains("[REDACTED] and [REDACTED]"));
+    assert!(!error.message.contains("ACCESS-OLD"));
+    assert!(!error.message.contains("ACCESS-NEW"));
+    assert_eq!(api_hits.load(Ordering::SeqCst), 2);
+    let stored: TokenBlob = serde_json::from_str(
+        machine
+            .store
+            .fetch(Kind::Tokens, &blob.origin, "p")
+            .unwrap()
+            .unwrap()
+            .expose(),
+    )
+    .unwrap();
+    assert_eq!(stored.refresh_token, "REFRESH-NEW");
+}
+
+#[test]
+fn mcp_serve_limits_clamp_zero_window_and_preserve_configured_caps() {
+    let args = hevy_cli::mcp::ServeArgs {
+        listen: None,
+        tls_cert: None,
+        tls_key: None,
+        insecure_allow_plaintext: false,
+        max_clients: 16,
+        allow_origin: vec![],
+        allow_host: vec![],
+        read_only: false,
+        allow_write: false,
+        token_file: None,
+        audit_file: None,
+        max_body: 1 << 20,
+        session_idle: 900,
+        rate_window_limit: 7,
+        rate_window_secs: 0,
+        rate_daily_limit: 41,
+        cache_ttl: 0,
+    };
+    let limits = args.limits();
+    assert_eq!(limits.per_window, 7);
+    assert_eq!(limits.window_secs, 1);
+    assert_eq!(limits.per_day, 41);
+    assert_eq!(limits.cache_ttl_secs, 0);
+}
+
+#[test]
+fn token_store_reports_unusable_parent_directory_without_fallback() {
+    use hevy_cli::mcp::tokens::{Grant, TokenStore};
+
+    let path = std::env::temp_dir().join(format!("hevy-mcp-parent-file-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, "not a directory").unwrap();
+    let store = TokenStore::new(path.join("tokens.json"));
+    let error = store.create("agent", Grant::Read, None).unwrap_err();
+    assert!(
+        !error.is_empty(),
+        "expected a descriptive store error, got {error:?}"
+    );
+    assert!(!path.join("tokens.json").exists());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn keyring_oauth_upstream_without_login_returns_auth_error_before_network() {
+    use hevy_cli::mcp::upstream::{KeyringCred, KeyringUpstream, Upstream};
+    use hevy_cli::refresh::Refresher;
+    use hevy_cli::request::{Body, Params};
+
+    let mock = ok_mock();
+    let machine = Machine::new("mcp-oauth-missing");
+    let origin = url::Url::parse(&mock.origin).unwrap();
+    let refresher = Refresher {
+        store: &*machine.store,
+        origin: origin.clone(),
+        oauth_origin: origin.clone(),
+        name: "p".into(),
+        client_id: "test-client".into(),
+        lock_dir: machine.config_dir.join("locks"),
+    };
+    let up = KeyringUpstream {
+        name: "p".into(),
+        origin,
+        declared_scopes: vec![],
+        cred: KeyringCred::Oauth(Box::new(refresher)),
+    };
+    let reg = hevy_cli::registry::load();
+    let op = hevy_cli::registry::find(&reg, "get-user-info").unwrap();
+    let req = hevy_cli::request::prepare_operation(op, &Params::default(), &Body::None).unwrap();
+    let error = up.call(op, &req).unwrap_err();
+    assert_eq!(error.kind, "auth");
+    assert!(error.message.contains("not logged in"));
+    assert!(
+        mock.requests().is_empty(),
+        "missing credentials must fail before network"
+    );
+}
+
+#[test]
+fn malformed_internal_http_method_is_a_usage_error_without_network_access() {
+    use hevy_cli::mcp::upstream::Upstream;
+    use hevy_cli::request::Prepared;
+
+    let mock = ok_mock();
+    let up = upstream(&mock.origin, &[]);
+    let reg = hevy_cli::registry::load();
+    let op = hevy_cli::registry::find(&reg, "get-user-info").unwrap();
+    let req = Prepared {
+        method: "invalid method".into(),
+        target: "/v1/user/info".into(),
+        headers: vec![],
+        content_type: None,
+        body: vec![],
+    };
+    let error = up.call(op, &req).unwrap_err();
+    assert_eq!(error.kind, "usage");
+    assert!(error.message.contains("cannot build request"));
+    assert!(!error.message.contains(KEY));
+    assert!(mock.requests().is_empty());
 }
