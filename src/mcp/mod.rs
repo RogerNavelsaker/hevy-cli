@@ -129,3 +129,17 @@ pub fn install_signal_handlers() {
         libc::signal(libc::SIGTERM, h);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{on_signal, STOP};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn signal_callback_requests_shutdown() {
+        STOP.store(false, Ordering::SeqCst);
+        on_signal(libc::SIGTERM);
+        assert!(STOP.load(Ordering::SeqCst));
+        STOP.store(false, Ordering::SeqCst);
+    }
+}
