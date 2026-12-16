@@ -81,6 +81,52 @@ Path parameters are positional (in path order) or `--path NAME=VALUE`; query par
 
 Write operations (`create-*`, `update-*`, `upload-*`, `delete-*`) change your real Hevy account when run against the real API. The test-suite exercises them only against a local mock server.
 
+## MCP server
+
+`hevy mcp serve` exposes the 28 operations from the pinned Hevy API registry as MCP tools, plus `server_info`. The server uses one Hevy credential while each HTTP client authenticates with its own client token; client tokens are shown only once and only their hashes are stored. Stdio is the default transport (JSON-RPC on stdout, diagnostics on stderr). Writes are hidden by default; enabling them requires both `--allow-write` on the server and a client token grant that includes the write operation. OAuth profile scopes are enforced as well.
+
+### Stdio (local agent)
+
+Create a token only if your agent is using the HTTP transport; stdio is a local, single-client connection and uses the selected Hevy profile directly. Example Claude Code configuration:
+
+```json
+{
+  "mcpServers": {
+    "hevy": {
+      "command": "hevy",
+      "args": ["mcp", "serve", "--profile", "live"]
+    }
+  }
+}
+```
+
+### Streamable HTTP (multiple agents)
+
+HTTP mode requires a client token on every request. Create one for each client, then start the server on loopback:
+
+```sh
+hevy mcp token create laptop --tools read --expires 30d
+hevy mcp serve --profile live --listen 127.0.0.1:8787
+```
+
+Forward the loopback port over SSH (`ssh -L 8787:127.0.0.1:8787 host`) for remote access. For Tailscale or a reverse proxy, use a trusted network boundary; when binding a non-loopback address, configure `--tls-cert` and `--tls-key`, or explicitly opt into `--insecure-allow-plaintext` only behind a trusted TLS-terminating proxy. The server validates Host and Origin; configure `--allow-host` and `--allow-origin` only for the names/origins your proxy or client needs. `/healthz` is unauthenticated and returns only a basic health status.
+
+An HTTP-capable MCP client can be configured with the endpoint and bearer header (replace the placeholder with the token printed by `token create`; do not commit it):
+
+```json
+{
+  "mcpServers": {
+    "hevy": {
+      "type": "http",
+      "url": "http://127.0.0.1:8787/mcp",
+      "headers": { "Authorization": "Bearer <client-token>" }
+    }
+  }
+}
+```
+
+Manage grants with `hevy mcp token list` and `hevy mcp token revoke <name>`. Use `--token-file PATH` to select a token store; the default is `~/.config/hevy-cli/mcp-tokens.json` and is created with restrictive permissions. For operational controls, `hevy mcp serve --help` documents client/session limits, request size, cache and shared rate-budget settings, and optional JSON-line audit output (`--audit-file`). Audit records exclude request bodies and credentials.
+
 ## Robot mode
 
 `--robot-mode` (explicit flag only; no env var enables it) makes the CLI a non-interactive machine interface for cron, CI and workout-sync jobs. It never prompts, never launches a browser, never uses color, and **never reads or writes the OS keyring**. Without the flag, behavior is unchanged and the `HEVY_*_<PROFILE>` credential variables below are **never read**. The two credential worlds never mix: a robot-mode OAuth profile is its own grant, separate from any keyring profile.

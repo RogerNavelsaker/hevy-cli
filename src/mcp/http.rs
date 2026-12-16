@@ -488,10 +488,11 @@ pub fn serve(
             scope.spawn(move || {
                 match &cx.cfg.tls {
                     None => handle_conn(tcp, cx),
-                    Some(t) => match rustls::ServerConnection::new(t.clone()) {
-                        Ok(conn) => handle_conn(rustls::StreamOwned::new(conn, tcp), cx),
-                        Err(_) => {}
-                    },
+                    Some(t) => {
+                        if let Ok(conn) = rustls::ServerConnection::new(t.clone()) {
+                            handle_conn(rustls::StreamOwned::new(conn, tcp), cx);
+                        }
+                    }
                 }
                 active.fetch_sub(1, Ordering::SeqCst);
             });
