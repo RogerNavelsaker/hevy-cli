@@ -1,5 +1,9 @@
 # hevy-cli
 
+<img src="assets/logo.png" alt="hevy-cli (unofficial)" width="96" height="96">
+
+Unofficial community tool; not affiliated with or endorsed by Hevy. Logo is an original design.
+
 Rust CLI (`hevy`) for the official [Hevy public REST API](https://api.hevyapp.com/docs) (`https://api.hevyapp.com`, header `api-key`). Needs a Hevy Pro account and an API key (see <https://developers.hevy.com>).
 
 - One executable route per documented operation (28), generated from the pinned official OpenAPI document.
