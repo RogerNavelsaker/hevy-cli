@@ -10,6 +10,7 @@ Rust CLI (`hevy`) for the official [Hevy public REST API](https://api.hevyapp.co
 - Generic `request` escape hatch for any `/v1/...` path.
 - Profiles, either API-key or OAuth (never both); keys, client secrets and tokens live only in the OS keyring.
 - Typed exit statuses, `--output json`, key redaction, same-origin-only key delivery.
+- `--robot-mode`: JSON envelopes and env-based credentials for unattended use (see Robot mode).
 
 ## Install
 
@@ -79,6 +80,71 @@ hevy --profile main request PUT /v1/pinned_notes/ID --json '{"content":"..."}'
 Path parameters are positional (in path order) or `--path NAME=VALUE`; query parameters via `--page`, `--page-size` or `-q NAME=VALUE`; JSON bodies via `--json` (literal, `@file`, or `-` for stdin); image bodies via `--file` (content type from extension or `--content-type`). `--out-file FILE` writes the response body to a file. `--profile` and `--output` may appear anywhere.
 
 Write operations (`create-*`, `update-*`, `upload-*`, `delete-*`) change your real Hevy account when run against the real API. The test-suite exercises them only against a local mock server.
+
+## Robot mode
+
+`--robot-mode` (explicit flag only; no env var enables it) makes the CLI a non-interactive machine interface for cron, CI and workout-sync jobs. It never prompts, never launches a browser, never uses color, and **never reads or writes the OS keyring**. Without the flag, behavior is unchanged and the `HEVY_*_<PROFILE>` credential variables below are **never read**. The two credential worlds never mix: a robot-mode OAuth profile is its own grant, separate from any keyring profile.
+
+Every invocation prints exactly one JSON document on stdout (stderr carries redacted diagnostics only):
+
+```json
+{"ok":true,"data":{...},"meta":{"operation":"list-workouts","profile":"my-main","http_status":200,"rate_limit":{"retry-after":"7"},"pagination":{"page":2,"page_count":9}}}
+{"ok":false,"error":{"kind":"not_found","message":"...","http_status":404,"exit_code":6,"retryable":false,"hint":"..."}}
+```
+
+`error.kind` is one of `usage` `auth` `scope` `not_found` `rate_limit` `server` `transport` `config`; `retryable` is true for `rate_limit`, `server` and `transport`. Exit codes are the typed ones above (`config` = 10, `scope` = 5, other 4xx = 9 with kind `usage`). `meta.rate_limit` carries any `Retry-After` / `RateLimit` / `X-RateLimit-*` response headers; `meta.pagination` appears when the body has `page`/`page_count`. A response written with `--output-file PATH` (alias of `--out-file`) returns `{"path","size","sha256","content_type"}` as `data`; a binary body without it is a `usage` error. `api list`, `api describe` and `auth status` return envelopes too (`auth status` has `credential_source: "env"`, makes no network call). `--help` and parse errors are envelopes as well. Every secret (key, client secret, tokens, codes) is scrubbed from all output, including `error.message`.
+
+### Credentials: namespaced env, per profile
+
+The profile is still chosen by `--profile` / `HEVY_PROFILE` / the default in `profiles.json` (the file is optional here). Its name is normalized for env lookup: uppercase, every non-`[A-Z0-9]` becomes `_` (`my-main` -> `MY_MAIN`); two profile names that normalize to the same suffix are rejected. Un-namespaced variables such as a bare `API_KEY` are never read. Secrets are never accepted as flag values.
+
+A profile is **API-key or OAuth, decided by which variables are present**; setting both sets is a `config` error (no silent precedence).
+
+| variable | mode | meaning |
+| -------- | ---- | ------- |
+| `HEVY_API_KEY_<P>` | api-key | personal API key (needs Hevy Pro) |
+| `HEVY_CLIENT_ID_<P>` | oauth | OAuth app client ID |
+| `HEVY_CLIENT_SECRET_<P>` | oauth | OAuth app client secret |
+| `HEVY_REDIRECT_PORT_<P>` | oauth, optional | loopback callback port, default `8765`; must match the registered redirect URI `http://127.0.0.1:<port>/callback` exactly |
+| `HEVY_BASE_URL_<P>` | both, optional | bare origin, default `https://api.hevyapp.com` (https, or loopback http); credentials go only there and cross-origin redirects are refused. OAuth uses `https://hevy.com/oauth/authorize` and `/api/token` |
+| `HEVY_STATE_DIR_<P>` | oauth, optional | directory of the state file (see below) |
+
+A missing variable is a `config` error naming the exact variable(s) expected.
+
+### OAuth state file
+
+API-key profiles have no state. OAuth refresh tokens rotate (single use) and cannot live in env, so robot mode keeps them in a state file: `$HEVY_STATE_DIR_<P>/<p>.json`, else `$XDG_STATE_HOME/hevy/robot/<p>.json`, else `~/.local/state/hevy/robot/<p>.json` (`<p>` = lowercase normalized profile). It is the only token store: directory 0700, file 0600, written atomically (temp file created 0600, fsync, rename), guarded by an exclusive `flock` around read-refresh-write with a reload after the lock, and the new refresh token is persisted **before** the new access token is used. A state file with group/world permissions, a symlink, or one owned by another user is refused. There is no refresh-token env seed and no export from the keyring: authorize the robot profile once with `auth login`/`auth complete` below (a separate grant; `auth logout` of a keyring profile does not affect it).
+
+First-time authorization, inside robot mode (the pending `state` is stored in the state file with an expiry; Hevy has no PKCE):
+
+```sh
+# headless / remote: print the authorize URL, finish elsewhere
+hevy --robot-mode --profile my-main auth login my-main --no-listen
+# -> {"ok":true,"data":{"authorize_url":"https://hevy.com/oauth/authorize?...","redirect_uri":"http://127.0.0.1:8765/callback","expires_in":300,"mode":"manual",...}}
+# open authorize_url in any browser, approve, copy the final redirect URL (the page will not load), then:
+hevy --robot-mode auth complete my-main --redirect-url-file ./redirect.txt     # or --redirect-url-stdin
+```
+
+`auth complete` validates scheme/host/port/path against the registered redirect URI, verifies `state`, rejects expired, replayed or denied attempts (`error=access_denied`), exchanges the code and writes the tokens. A mistyped URL (wrong host/port/path) does not consume the attempt. The redirect URL / code is only read from a file or stdin, never from a flag.
+
+Without `--no-listen`, `auth login` also binds the loopback callback on the registered port, waits up to `--timeout` seconds (default 300) and finishes the exchange. Output contract: **one** envelope on stdout, after completion (`data.authenticated: true`, plus `authorize_url`, `redirect_uri`, `mode: "listen"`, no tokens); the authorize URL is printed to stderr as `authorize_url: ...` while waiting (it holds only the client id and the one-time state).
+
+### Examples
+
+```sh
+# cron: nightly workout count (API key)
+HEVY_API_KEY_MAIN=... hevy --robot-mode --profile main api count-workouts | jq '.data.workout_count'
+
+# CI: fail on non-retryable errors, retry on rate limit / server / transport
+out=$(hevy --robot-mode --profile ci api list-workouts --page 1 --page-size 10) \
+  || { jq -e '.error.retryable' <<<"$out" >/dev/null && echo retry || exit 1; }
+
+# workout-sync (OAuth): authorize once, then run unattended; tokens rotate in the state file
+export HEVY_CLIENT_ID_SYNC=... HEVY_CLIENT_SECRET_SYNC=... HEVY_STATE_DIR_SYNC=/var/lib/hevy-sync
+hevy --robot-mode auth login sync --no-listen          # once
+hevy --robot-mode auth complete sync --redirect-url-file redirect.txt
+hevy --robot-mode --profile sync api list-workout-events -q since=2026-01-01T00:00:00Z
+```
 
 ## Exit statuses
 
