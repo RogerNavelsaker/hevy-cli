@@ -3,3 +3,5 @@
 *.profraw
 lcov.info
 .direnv/
+.den/.cache
+.den/.gc-root
