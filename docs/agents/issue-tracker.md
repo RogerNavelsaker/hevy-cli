@@ -15,7 +15,7 @@ Never hand-edit `.seeds/*.jsonl` or `.mulch/expertise/*.jsonl`; always use the `
 
 - **Create an issue**: `seeds create --title "..." --type <task|bug|feature|epic> --priority <0-4> --description "..." --labels "l1,l2"`. Add `--from <id>` for non-blocking provenance when discovered while working on `<id>`.
   - For `/triage` category roles, use label `bug` (with `--type bug`) or `enhancement` (with `--type feature`).
-- **Read an issue**: `seeds show <id> --format json` (or `seeds show <id> --format markdown`).
+- **Read an issue**: `seeds show <id> --format json` (or `seeds show <id>`).
 - **List / filter issues**:
   - Open / active: `seeds list --status open --format json`, `seeds list --status in_progress --format json`
   - Ready (open with no unresolved blockers): `seeds ready --format json`
@@ -46,7 +46,7 @@ Terrarium reads `.seeds/issues.jsonl` directly (pass `-d <dir>` when inspecting 
 
 ## Expertise & outcome tracking (`mulch`)
 
-- **Query prior context**: `mulch prime`, `mulch query --domain <domain> --format markdown`, or `mulch search "<query>"`.
+- **Query prior context**: `mulch prime`, `mulch query --domain <domain>`, or `mulch search "<query>"`.
 - **Record insights / decisions / failures**:
   `mulch record <domain> --type <convention|pattern|failure|decision|reference|guide> --description "..." --evidence-seeds <id>`
   (for `decision`, prefer `--title "..." --rationale "..."`; for `failure`, provide `--description "..." --resolution "..."`).
