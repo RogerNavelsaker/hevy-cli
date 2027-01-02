@@ -1,6 +1,6 @@
 # Triage Labels
 
-The skills speak in terms of five canonical triage roles. This file maps those roles to the actual label strings used in Seeds (`seeds label add <id> <label>` / `seeds label remove <id> <label>`).
+The skills speak in terms of five canonical triage roles. This file maps those roles to the actual label strings used in Seeds (`seeds label add <id> <label>` / `seeds label rm <id> <label>`).
 
 | Label in mattpocock/skills | Label in our tracker | Meaning                                  |
 | -------------------------- | -------------------- | ---------------------------------------- |
@@ -14,4 +14,4 @@ Category roles use the label strings `bug` (paired with `--type bug`) and `enhan
 
 When a skill mentions a role (e.g. "apply the AFK-ready triage label"), apply the corresponding label string from this table via `seeds label`. Seeds accepts labels directly on issues without separate label pre-creation.
 
-During `/triage`, combine label filters (`seeds list --unlabeled --json`, `seeds list --label needs-triage --json`, `seeds ready --label ready-for-agent --json`) with Terrarium (`seeds triage --json`, `seeds priority --json`, `terrarium graph --bottlenecks`) to rank ready tickets and align issue priority (`P0`–`P4`) with dependency-graph bottlenecks.
+During `/triage`, combine label filters (`seeds list --unlabeled --format json`, `seeds list --label needs-triage --format json`, `seeds ready --label ready-for-agent --format json`) with `seeds triage --format json`, `seeds priority --format json`, and `seeds graph --bottlenecks` to rank ready tickets and align issue priority (`P0`–`P4`) with dependency-graph bottlenecks.
