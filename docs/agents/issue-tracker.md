@@ -23,9 +23,9 @@ Never hand-edit `.seeds/*.jsonl` or `.mulch/expertise/*.jsonl`; always use the `
   - By label: `seeds list --label <label> --format json` (all labels) or `seeds list --label-any <l1>,<l2> --format json` (any label)
   - Search: `seeds search "<query>" --format json`
 - **Claim work**: `seeds update <id> --claim --as <agent>` (atomically transitions `open` -> `in_progress` and sets `assignee`; fails if already claimed).
-- **Apply / remove labels**: `seeds label add <id> <labels...>` and `seeds label rm <id> <labels...>` (or `seeds update <id> --add-label ... --remove-label ...`).
+- **Apply / remove labels**: `seeds label add <id> <label>` and `seeds label rm <id> <label>` (or `seeds update <id> --add-label ... --remove-label ...`).
 - **Comment / append triage notes or agent briefs**: Seeds stores issue text in `description` rather than a separate comments collection. Read the existing `description` via `seeds show <id> --format json`, append a dated section (`## Triage Notes`, `## Agent Brief`, or `## Comments`) preserving prior content, and write back with `seeds update <id> --description "..."`.
-- **Parent-child (specs & plans)**: create the parent spec/epic with `seeds create --type epic ...`. Manage ordered child tickets with `seeds plan create <epic-id>` + `seeds plan adopt <plan-id> <child-ids...>` (or spawn children directly via `seeds plan submit <epic-id>`), and pass `--from <epic-id>` when creating children manually.
+- **Parent-child (specs & plans)**: create the parent spec/epic with `seeds create --type epic ...`. Manage ordered child tickets with `seeds plan create <epic-id>` + `seeds plan adopt <plan-id> <child-ids...>` (or submit a JSON plan file for an existing parent issue with `seeds plan submit <seed-id> --plan <plan.json>`), and pass `--from <epic-id>` when creating children manually.
 - **Blocking / dependencies**: `seeds dep add <child-id> <blocker-id>` (or `seeds block <child-id> --by <blocker-id>`); remove with `seeds dep rm <child-id> <blocker-id>` (or `seeds unblock <child-id>`). Inspect via `seeds dep list <id>` and `seeds blocked --format json`. `seeds ready` automatically excludes blocked issues.
 - **Close**: append any final summary to `description` if needed, then `seeds close <id> --reason "..."`.
 - **Commit tracker changes**: `seeds sync` stages and commits `.seeds/`.
@@ -46,7 +46,7 @@ Terrarium reads `.seeds/issues.jsonl` directly (pass `-d <dir>` when inspecting 
 
 ## Expertise & outcome tracking (`mulch`)
 
-- **Query prior context**: `mulch prime`, `mulch query [domain] --format markdown`, or `mulch search "<query>"`.
+- **Query prior context**: `mulch prime`, `mulch query --domain <domain> --format markdown`, or `mulch search "<query>"`.
 - **Record insights / decisions / failures**:
   `mulch record <domain> --type <convention|pattern|failure|decision|reference|guide> --description "..." --evidence-seeds <id>`
   (for `decision`, prefer `--title "..." --rationale "..."`; for `failure`, provide `--description "..." --resolution "..."`).
