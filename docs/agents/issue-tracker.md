@@ -1,15 +1,15 @@
-# Issue tracker: Seeds + Terrarium + Mulch
+# Issue tracker: Seeds + Seeds + Mulch
 
 Issues, specs, and plans for this repo live git-natively in **Seeds** (`seeds`, `.seeds/`), with `seeds graph`, `seeds triage`, and `seeds tracks` providing dependency-graph analysis, topological triage ranking, and parallel track planning over `.seeds/`, and **Mulch** (`mulch`, `.mulch/`) recording structured expertise, decisions, failure resolutions, and session outcomes.
 
 Never hand-edit `.seeds/*.jsonl` or `.mulch/expertise/*.jsonl`; always use the `seeds` and `mulch` CLIs (which handle file locking, schema validation, and deduplication).
 
-> **PATH note for `tr`**: In the devenv toolchain, `tr` resolves to `terrarium` (`~/.devenv/profile/bin/tr`), shadowing POSIX `/usr/bin/tr`. Use `terrarium` explicitly in minimal non-devenv shells, and call `/usr/bin/tr` explicitly whenever POSIX character translation is needed in shell pipelines.
+> **PATH note for `seeds`**: In the devenv toolchain, `seeds` resolves to `seeds` (`~/.devenv/profile/bin/tr`), shadowing POSIX `/usr/bin/tr`. Use `seeds` explicitly in minimal non-devenv shells, and call `/usr/bin/tr` explicitly whenever POSIX character translation is needed in shell pipelines.
 
 ## Session lifecycle
 
 - **Start of session**: run `seeds prime` and `mulch prime` (or `mulch prime --files <paths...>`) to load tracker workflow rules and relevant expertise records; run `seeds triage --format json` (or `seeds graph --open-only`) when selecting or ordering ready work.
-- **Before finishing**: close or file follow-up seeds (`seeds close`, `seeds create --from <id>`), record durable learnings or decisions in Mulch (`mulch learn`, `mulch record <domain> ... --evidence-seeds <id>`), and commit state changes when appropriate (`seeds sync`, `mulch sync`).
+- **Before finishing**: close or file follow-up seeds (`seeds close`, `seeds create --title "..." --from <id>`), record durable learnings or decisions in Mulch (`mulch learn`, `mulch record <domain> --type convention "<content>" --evidence-seeds <id>`), and commit state changes when appropriate (`seeds sync`, `mulch sync`).
 
 ## Conventions (`seeds`)
 
@@ -17,7 +17,7 @@ Never hand-edit `.seeds/*.jsonl` or `.mulch/expertise/*.jsonl`; always use the `
   - For `/triage` category roles, use label `bug` (with `--type bug`) or `enhancement` (with `--type feature`).
 - **Read an issue**: `seeds show <id> --format json` (or `seeds show <id>`).
 - **List / filter issues**:
-  - Open / active: `seeds list --status open --format json`, `seeds list --status in_progress --format json`
+  - Open / active: `seeds list --status open --format json`, `seeds list --status in-progress --format json`
   - Ready (open with no unresolved blockers): `seeds ready --format json`
   - Unlabeled: `seeds list --unlabeled --format json`
   - By label: `seeds list --label <label> --format json` (all labels) or `seeds list --label-any <l1>,<l2> --format json` (any label)
@@ -32,7 +32,7 @@ Never hand-edit `.seeds/*.jsonl` or `.mulch/expertise/*.jsonl`; always use the `
 
 ## Graph analysis & prioritization (`seeds graph`)
 
-Terrarium reads `.seeds/issues.jsonl` directly (pass `-d <dir>` when inspecting another checkout's `.seeds/`):
+Seeds reads `.seeds/issues.jsonl` directly (pass `-d <dir>` when inspecting another checkout's `.seeds/`):
 
 - **Rank ready work**: `seeds triage --format json [--limit <n>]` — ranks unblocked issues using PageRank, betweenness centrality, and critical-path length. Use this when answering "what's ready for agents to pick up?" or choosing the highest-leverage next ticket.
 - **Inspect dependency trees & bottlenecks**:
@@ -48,7 +48,7 @@ Terrarium reads `.seeds/issues.jsonl` directly (pass `-d <dir>` when inspecting 
 
 - **Query prior context**: `mulch prime`, `mulch query --domain <domain>`, or `mulch search "<query>"`.
 - **Record insights / decisions / failures**:
-  `mulch record <domain> --type <convention|pattern|failure|decision|reference|guide> --description "..." --evidence-seeds <id>`
+  `mulch record <domain> --type convention "<content>" --evidence-seeds <id>` (or `--type failure --description "..." --resolution "..."`, `--type decision --title "..." --rationale "..."`, or `--type pattern|reference|guide --name "..." --description "..."`
   (for `decision`, prefer `--title "..." --rationale "..."`; for `failure`, provide `--description "..." --resolution "..."`).
 - **Commit expertise changes**: `mulch sync` validates, stages, and commits `.mulch/`.
 
@@ -73,4 +73,4 @@ Used by `/wayfinder`. The **map** is an epic seed + plan with **child** seeds as
 - **Blocking**: `seeds dep add <child-id> <blocker-id>` (verify acyclic structure and critical path with `seeds graph --open-only --critical-path` / `seeds insights --format json`).
 - **Frontier query**: inspect `seeds plan show <map-id> --format json` alongside `seeds ready --label-any wayfinder:research,wayfinder:prototype,wayfinder:grilling,wayfinder:task --format json` and `seeds triage --format json` (or `seeds tracks --format json` when fanning out parallel tracks); pick the first open, unblocked, unassigned (`status == "open"` and no `assignee`) child by plan order (breaking ties by `seeds triage` score).
 - **Claim**: `seeds update <id> --claim --as <agent>`, the session's first write.
-- **Resolve**: append the answer under `## Answer` in the child's description (`seeds update <id> --description "..."`), close with `seeds close <id> --reason "<gist>"`, append a context pointer under `## Decisions so far` on `<map-id>`, and record durable learnings in Mulch (`mulch record <domain> ... --evidence-seeds <id>`).
+- **Resolve**: append the answer under `## Answer` in the child's description (`seeds update <id> --description "..."`), close with `seeds close <id> --reason "<gist>"`, append a context pointer under `## Decisions so far` on `<map-id>`, and record durable learnings in Mulch (`mulch record <domain> --type convention "<content>" --evidence-seeds <id>`).

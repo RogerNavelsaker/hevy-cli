@@ -12,7 +12,7 @@ If `GLOSSARY.md` or `docs/adr/` don't exist yet, **proceed silently**. Don't fla
 
 ## File structure
 
-Single-context repo paired with Mulch, Seeds, and Terrarium:
+Single-context repo paired with Mulch, Seeds, and Seeds:
 
 ```
 /
